@@ -43,3 +43,9 @@ desktop.ini
 
 # НО разрешаем .editorconfig (важен для окончаний строк)
 !.editorconfig
+# Local settings and tests
+__pycache__/
+*.pyc
+*.settings
+.venv/
+.ruff_cache/

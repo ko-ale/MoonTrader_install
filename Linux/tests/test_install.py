@@ -69,7 +69,7 @@ class Security(Sandbox):
 
         run = self.mock(sec, "run", side_effect=fail)
         with self.assertRaises(subprocess.CalledProcessError):
-            sec.fail2ban(2222)
+            sec.fail2ban(2222, "192.0.2.1")
         self.assertEqual(sec.OLD.read_text(), sec.BROKEN)
         self.assertFalse(sec.JAIL.exists())
         self.assertNotIn(call("systemctl", "restart", "fail2ban"), run.call_args_list)
@@ -78,7 +78,7 @@ class Security(Sandbox):
         self.mock(sec, "active", return_value=True)
         self.mock(sec, "run", return_value="enabled")
         self.mock(sec, "check_jail")
-        sec.fail2ban(2222)
+        sec.fail2ban(2222, "192.0.2.1")
         self.assertIn("port = 2222\n", sec.JAIL.read_text())
         self.assertIn("backend = systemd", sec.JAIL.read_text())
 
@@ -200,11 +200,15 @@ class Settings(Sandbox):
     def test_update_keeps_role(self):
         for role in g.ROLES:
             meta = {"user": "ubuntu", "role": role, "guardian": True}
-            with patch.object(app, "read_meta", return_value=meta), patch.object(
-                app, "operator", return_value='{"role":"' + role + '","settings":true}'
-            ), patch.object(app.pwd, "getpwnam", return_value=True), patch.object(
-                app, "processes", return_value=[123]
-            ), patch("builtins.input", side_effect=AssertionError):
+            with (
+                patch.object(app, "read_meta", return_value=meta),
+                patch.object(
+                    app, "operator", return_value='{"role":"' + role + '","settings":true}'
+                ),
+                patch.object(app.pwd, "getpwnam", return_value=True),
+                patch.object(app, "processes", return_value=[123]),
+                patch("builtins.input", side_effect=AssertionError),
+            ):
                 result, opts = app.plan(self.s, 3)
                 self.assertEqual(result, meta)
                 self.assertEqual(opts, {"role": role, "action": "settings"})
@@ -258,6 +262,7 @@ class Supervisor(Sandbox):
         self.guard = g.Guardian("watchdog")
         self.mock(g, "processes", return_value=[])
         self.mock(g, "pane", return_value="")
+        self.host = self.mock(g, "server_pid", return_value="50")
         self.mark = self.mock(g, "marker", return_value=True)
         self.start = self.mock(self.guard, "start")
         g.save({"running": {"pid": 123, "boot": g.BOOT}})
@@ -268,15 +273,23 @@ class Supervisor(Sandbox):
         self.start.assert_called_once()
 
     def test_no_marker(self):
+        # Only Watchdog restarts without a marker. See test_audit.py.
+        self.guard.role = "core"
         self.mark.return_value = False
         self.assertTrue(self.guard.step()[0].startswith("WARN"))
         self.start.assert_not_called()
 
     def test_manual_stop(self):
         self.mock(self.guard, "matches", return_value=True)
-        self.mock(g, "pane_info", return_value=("%1", "123"))
+        self.mock(self.guard, "alive", return_value=True)
+        self.mock(g, "panes", return_value=[("%1", "123")])
         self.mock(g, "tmux")
-        self.guard.stop(g.read_state())
+        with redirect_stdout(io.StringIO()):
+            self.guard.stop(g.read_state())
+        self.assertEqual(self.guard.step(), [])
+        self.guard.alive.return_value = False
+        self.guard.step()
+        self.assertNotIn("running", g.read_state())
         self.guard.step()
         self.start.assert_not_called()
 
@@ -303,9 +316,17 @@ class Supervisor(Sandbox):
         self.start.assert_called_once()
 
     def test_occupied_pane(self):
-        g.pane.return_value = "99"
+        # The exited process is still in its pane.
+        g.pane.return_value = "123"
         self.guard.step()
         self.start.assert_not_called()
+        self.assertIn("running", g.read_state())
+        # Only an extra pane of the operator is left. It is renamed, never closed.
+        g.pane.return_value = "99"
+        tmux = self.mock(g, "tmux")
+        self.guard.step()
+        self.assertEqual([c.args[0] for c in tmux.call_args_list], ["rename-session"])
+        self.start.assert_called_once()
 
 
 class Additional(Sandbox):
@@ -323,6 +344,8 @@ class Additional(Sandbox):
         self.mock(sec, "session", return_value=self.s)
         self.mock(sec, "verify_ssh")
         self.mock(sec, "fw_ok", return_value=True)
+        self.mock(sec, "disarm")
+        self.mock(sec, "fail2ban")
         self.s.login_start = 99
         with self.assertRaises(RuntimeError):
             sec.confirm(self.root)
@@ -330,15 +353,21 @@ class Additional(Sandbox):
         self.s.login_start = 112
         sec.confirm(self.root)
         self.assertTrue((self.root / "confirmed").exists())
+        self.assertFalse((self.root / "pending").exists())
+        sec.disarm.assert_called_once_with(self.root)
+        sec.fail2ban.assert_called_once_with(22, "192.0.2.1")
 
     def test_key_auth_precedes_changes(self):
         self.mock(app.os, "geteuid", return_value=0)
         self.mock(app, "menu", return_value=1)
         self.mock(sec, "session", side_effect=RuntimeError("login failed"))
         update = self.mock(app, "maintenance")
-        with patch.object(app.Path, "exists", return_value=True), patch.dict(
-            os.environ
-        ), patch.object(os, "umask"), self.assertRaisesRegex(RuntimeError, "login failed"):
+        with (
+            patch.object(app.Path, "exists", return_value=True),
+            patch.dict(os.environ),
+            patch.object(os, "umask"),
+            self.assertRaisesRegex(RuntimeError, "login failed"),
+        ):
             app.main()
         update.assert_not_called()
 
@@ -398,7 +427,8 @@ class Additional(Sandbox):
         guard.exe.touch(mode=0o700)
         self.mock(g, "processes", return_value=[])
         self.mock(g, "pane", return_value="")
-        self.mock(g, "tmux", return_value=subprocess.CompletedProcess([], 0))
+        self.mock(g, "server_pid", return_value="50")
+        self.mock(g, "tmux")
         with self.assertRaisesRegex(RuntimeError, "Missing default"):
             guard.start({}, auto=True)
-        self.assertEqual(g.tmux.call_count, 1)
+        g.tmux.assert_not_called()

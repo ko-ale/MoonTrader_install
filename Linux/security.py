@@ -1,5 +1,6 @@
 """Root-only SSH, UFW and Fail2Ban operations for Debian/Ubuntu."""
 
+import ast
 import fcntl
 import ipaddress
 import json
@@ -29,6 +30,7 @@ UFW = [
     )
 ]
 BACKUPS = Path("/var/lib/moontrader/backups")
+BOOT_REVERT = Path("/etc/systemd/system/mt-revert-boot.service")
 HEADER = "# Managed by MoonTrader_install\n"
 SSH = "/usr/sbin/sshd"
 TIMEOUT = 300
@@ -237,7 +239,8 @@ def reload_sshd(socket_change):
         run("systemctl", "daemon-reload")
         run("systemctl", "restart", "ssh.socket", "ssh.service")
     else:
-        run("systemctl", "reload", "ssh.service")
+        # At boot ssh.service can still be idle behind ssh.socket. It then reads the new files itself.
+        run("systemctl", "try-reload-or-restart", "ssh.service")
 
 
 def change_lock(d):
@@ -246,9 +249,51 @@ def change_lock(d):
     return lock
 
 
+def arm(d):
+    """Revert on a timer in this boot, or during the next boot if the server restarts first."""
+    command = ["/usr/bin/python3", "-I", str(d / "security.py"), "rollback"]
+    atomic(
+        BOOT_REVERT,
+        HEADER
+        + f"""[Unit]
+Description=Revert unconfirmed MoonTrader SSH and UFW changes
+After=ssh.service ssh.socket ufw.service
+ConditionPathExists={d}/pending
+
+[Service]
+Type=oneshot
+ExecStart={" ".join(command)}
+
+[Install]
+WantedBy=multi-user.target
+""",
+        0o644,
+    )
+    run("systemctl", "daemon-reload")
+    run("systemctl", "enable", BOOT_REVERT.name, stderr=subprocess.DEVNULL)
+    run(
+        "systemd-run",
+        "--unit=mt-revert-" + d.name,
+        f"--on-active={TIMEOUT}s",
+        "--timer-property=AccuracySec=1s",
+        *command,
+    )
+
+
+def disarm(d):
+    run("systemctl", "stop", f"mt-revert-{d.name}.timer", check=False, stderr=subprocess.DEVNULL)
+    if BOOT_REVERT.exists() and f"{d}/pending" in BOOT_REVERT.read_text():
+        run("systemctl", "disable", BOOT_REVERT.name, check=False, stderr=subprocess.DEVNULL)
+        BOOT_REVERT.unlink(missing_ok=True)
+
+
 def rollback(d):
     with change_lock(d):
         if not (d / "pending").exists():
+            return
+        if (d / "confirmed").exists():
+            (d / "pending").unlink()
+            disarm(d)
             return
         print("Restoring SSH & UFW", d, flush=True)
         meta = json.loads((d / "pending").read_text())
@@ -262,11 +307,15 @@ def rollback(d):
             if meta["ufw"]:
                 run("ufw", "reload")
         (d / "pending").unlink()
+        disarm(d)
 
 
 def confirm(d):
     s = session()
     with change_lock(d):
+        require(
+            (d / "pending").exists(), "Nothing to confirm. The change was reverted or confirmed."
+        )
         meta = json.loads((d / "pending").read_text())
         require(
             s.user == meta["user"]
@@ -277,8 +326,13 @@ def confirm(d):
         )
         verify_ssh(s, s.port)
         require(fw_ok(s.port, meta["udp"]), "UFW check failed")
+        # Finish here. The first terminal may already be gone.
         (d / "confirmed").touch()
-    print("SSH OK. Return to the first terminal.")
+        (d / "pending").unlink()
+        disarm(d)
+        print("SSH OK. The new settings are permanent.", flush=True)
+        fail2ban(s.port, s.remote)
+    print("Return to the first terminal. If it was closed, run the installer again to finish.")
 
 
 def ssh_config(s, port):
@@ -319,6 +373,12 @@ def explicit_port(text, old, new):
 
 
 def harden(s, port, udp, prompt):
+    # A disconnected installer can leave an active rollback behind. Never
+    # overwrite its boot unit or take an unconfirmed state as the new baseline.
+    require(
+        not BOOT_REVERT.exists() and not BOOT_REVERT.is_symlink(),
+        "Check mt-revert-boot.service. Confirm the previous SSH change or wait for rollback.",
+    )
     config = ssh_config(s, port)
     change = port != s.port
     main = MAIN.read_text()
@@ -344,9 +404,9 @@ def harden(s, port, udp, prompt):
                 )
     if DROP.exists() and DROP.read_text() == config and fw_ok(port, udp):
         verify_ssh(s, port)
+        run("systemctl", "enable", "ufw", stderr=subprocess.DEVNULL)
         return
     d = backup([DROP, *UFW] + ([MAIN] if edited != main else []))
-    unit = "mt-revert-" + d.name
     shutil.copy2(__file__, d / "security.py")
     meta = {
         "socket": socket_change,
@@ -358,17 +418,8 @@ def harden(s, port, udp, prompt):
         "main": edited != main,
     }
     atomic(d / "pending", json.dumps(meta))
-    run(
-        "systemd-run",
-        "--unit=" + unit,
-        f"--on-active={TIMEOUT}s",
-        "--timer-property=AccuracySec=1s",
-        "/usr/bin/python3",
-        "-I",
-        str(d / "security.py"),
-        "rollback",
-    )
     try:
+        arm(d)
         if edited != main:
             atomic(MAIN, edited, stat.S_IMODE(MAIN.stat().st_mode))
         atomic(DROP, config, 0o644)
@@ -384,6 +435,7 @@ def harden(s, port, udp, prompt):
         run("ufw", "default", "allow", "outgoing")
         if not enabled:
             run("ufw", "--force", "enable")
+        run("systemctl", "enable", "ufw", stderr=subprocess.DEVNULL)
         reload_sshd(socket_change)
         require(
             listening(port) and (not change or not listening(s.port)) and fw_ok(port, udp),
@@ -399,11 +451,11 @@ def harden(s, port, udp, prompt):
             flush=True,
         )
         while not (d / "confirmed").exists():
-            require((d / "pending").exists(), "SSH confirmation timed out")
+            if not (d / "pending").exists():
+                require((d / "confirmed").exists(), "SSH confirmation timed out")
             time.sleep(1)
         with change_lock(d):
-            (d / "pending").unlink()
-        run("systemctl", "stop", unit + ".timer")
+            pass  # confirm() keeps the lock until the timer and Fail2Ban are settled
     except BaseException:
         rollback(d)
         raise
@@ -447,24 +499,44 @@ def check_jail(port):
     print("Fail2Ban sshd OK (3 / 3600 / 86400)", run("fail2ban-client", "get", "sshd", "ignoreip"))
 
 
-def fail2ban(port):
+def ignored(text):
+    """Addresses from `fail2ban-client -d`, i.e. the merged configuration, not the live jail."""
+    result = []
+    for line in text.splitlines():
+        if line.startswith("['set', 'sshd', 'addignoreip'"):
+            result += ast.literal_eval(line)[3:]
+    return result
+
+
+def fail2ban(port, remote):
+    # The administrator has just proved the key from this address. Never lock it out.
+    address = ipaddress.ip_address(remote)
+    address = str(getattr(address, "ipv4_mapped", None) or address)
     before = OLD.read_text() if OLD.exists() else ""
     after = repair_old(before)
     require(not JAIL.exists() or JAIL.read_text().startswith(HEADER), "Unmanaged Fail2Ban drop-in")
     d = backup([OLD, JAIL])
     was_active = active("fail2ban")
     was_enabled = run("systemctl", "is-enabled", "fail2ban", check=False) == "enabled"
+    old_jail = JAIL.read_text() if JAIL.exists() else ""
+    managed = re.search(r"^ignoreip = (.*)$", old_jail, re.M)
+    config = (
+        HEADER
+        + f"[sshd]\nenabled = true\nbackend = systemd\nport = {port}\nmaxretry = 3\nfindtime = 3600\nbantime = 86400\n"
+    )
     changed = False
     try:
         if before != after:
             atomic(OLD, after)
-        atomic(
-            JAIL,
-            HEADER
-            + f"[sshd]\nenabled = true\nbackend = systemd\nport = {port}\nmaxretry = 3\nfindtime = 3600\nbantime = 86400\n",
-            0o644,
-        )
+        # Read ignoreip from the other files first, our own line would hide it.
+        atomic(JAIL, config, 0o644)
+        keep = ignored(run("fail2ban-client", "-d")) + (managed[1].split() if managed else [])
+        config += "ignoreip = " + " ".join(dict.fromkeys([*keep, address])) + "\n"
+        atomic(JAIL, config, 0o644)
         run("fail2ban-client", "-t")
+        if was_active and was_enabled and before == after and old_jail == config:
+            check_jail(port)
+            return
         changed = True
         run("systemctl", "enable", "fail2ban")
         run("systemctl", "restart", "fail2ban")

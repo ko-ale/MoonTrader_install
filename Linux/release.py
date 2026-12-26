@@ -1,5 +1,6 @@
 """Install user-owned files with the privileges of the MoonTrader operator."""
 
+import hashlib
 import json
 import os
 import platform
@@ -30,9 +31,13 @@ def probe():
     if g.SETTINGS.exists():
         values = g.parse_settings(g.SETTINGS.read_text())
         args = shlex.split(values.get("MT_CORE_ARGS", ""))
-        role = "watchdog" if "--watchdog-mode" in args else values.get("MT_ROLE", "core")
-        g.arguments(values, role)
-        return {"role": role, "binary": g.binary(values, role).is_file(), "settings": True}
+        role = values.get("MT_ROLE", "core")
+        if role != "duo" and "--watchdog-mode" in args:
+            role = "watchdog"
+        for member in g.members(role):
+            g.arguments(values, member)
+        present = all(g.binary(values, member).is_file() for member in g.members(role))
+        return {"role": role, "binary": present, "settings": True}
     root = directory()
     return {
         "role": None,
@@ -55,12 +60,15 @@ def initialize(opts):
         MT_CORE_ARGS={
             "core": "--no-update",
             "watchdog": "--watchdog-mode --no-update",
+            "duo": "--watchdog-mode --no-update",
             "monitor": "",
         }[opts["role"]],
         MT_CORE_SERVER_NAME=opts["name"],
         TG_API_TOKEN=opts["token"],
         TG_CHAT_ID=opts["chat"],
     )
+    if opts["role"] == "duo":
+        values["BOT_CLIENT_ARGS"] = ""
     g.ensure(all("\n" not in v and "\r" not in v for v in values.values()), "Invalid settings")
     g.write_private(g.SETTINGS, "".join(k + "=" + shlex.quote(v) + "\n" for k, v in values.items()))
 
@@ -111,15 +119,17 @@ def unpack(src, dest, role):
             with tar.extractfile(item) as f, out.open("xb") as target:
                 shutil.copyfileobj(f, target)
             out.chmod(0o700 if item.mode & 0o111 else 0o600)
-    exe = g.binary({"MT_CORE_DIR": str(dest)}, role)
-    with exe.open("rb") as f:
-        ident = f.read(20)
-    machine = {"x86_64": 62, "aarch64": 183}[platform.machine()]
-    g.ensure(
-        ident[:6] == b"\x7fELF\x02\x01" and int.from_bytes(ident[18:20], "little") == machine,
-        "Invalid executable architecture",
-    )
-    exe.chmod(0o700)
+    for member in g.members(role):
+        exe = g.binary({"MT_CORE_DIR": str(dest)}, member)
+        g.ensure(exe.is_file(), f"Missing {member} executable in archive")
+        with exe.open("rb") as f:
+            ident = f.read(20)
+        machine = {"x86_64": 62, "aarch64": 183}[platform.machine()]
+        g.ensure(
+            ident[:6] == b"\x7fELF\x02\x01" and int.from_bytes(ident[18:20], "little") == machine,
+            "Invalid executable architecture",
+        )
+        exe.chmod(0o700)
 
 
 def preserve(old, new):
@@ -136,6 +146,25 @@ def preserve(old, new):
                 shutil.copy2(p, q)
 
 
+def require_stopped():
+    g.ensure(not g.processes(), "Stop all MoonTrader processes before replacing binaries")
+    for key in (None, *g.PAIR):
+        g.ensure(not g.pane(key), "Close the MoonTrader tmux session before replacing binaries")
+        state = g.read_state(key)
+        if state.pop("running", None):
+            # No process and no pane. The record is stale and must not start the new version.
+            g.save(state, key)
+            print("Cleared stale state / " + (key or "single role"))
+
+
+def checksum(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        for part in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(part)
+    return digest.hexdigest()
+
+
 def deploy(opts):
     role = opts["role"]
     settings = g.parse_settings(g.SETTINGS.read_text())
@@ -147,19 +176,19 @@ def deploy(opts):
         and root.name in ("moontrader", "MoonTrader"),
         "Custom install path requires manual binary update",
     )
-    g.ensure(
-        not g.processes() and not g.pane() and not g.read_state().get("running"),
-        "Stop MoonTrader before replacing binaries",
-    )
+    require_stopped()
     with tempfile.TemporaryDirectory(dir=root.parent, prefix=".mt-update-") as tmp:
         path = Path(tmp)
         stage = path / "new"
         stage.mkdir()
         download(opts.get("url"), path / "download")
+        digest = checksum(path / "download")
+        print("Archive SHA-256", digest)
+        g.ensure(opts.get("sha256") in (None, "", digest), "Archive SHA-256 mismatch")
         unpack(path / "download", stage, role)
         if root.exists():
             preserve(root, stage)
-        g.ensure(not g.processes() and not g.pane(), "Application started during update")
+        require_stopped()
         backup = None
         if root.exists():
             backup = Path(tempfile.mkdtemp(dir=root.parent, prefix=".moontrader-backup-")) / "old"
@@ -192,11 +221,13 @@ def main(opts):
             if not existing:
                 g.SETTINGS.unlink(missing_ok=True)
             raise
-        exe = g.binary(g.parse_settings(g.SETTINGS.read_text()), opts["role"])
-        g.ensure(exe.is_file(), "Selected role binary not found")
-        if not os.access(exe, os.X_OK):
-            g.ensure(not exe.is_symlink(), "Review binary symlink")
-            exe.chmod(0o700)
+        values = g.parse_settings(g.SETTINGS.read_text())
+        for member in g.members(opts["role"]):
+            exe = g.binary(values, member)
+            g.ensure(exe.is_file(), "Selected role binary not found")
+            if not os.access(exe, os.X_OK):
+                g.ensure(not exe.is_symlink(), "Review binary symlink")
+                exe.chmod(0o700)
 
 
 if __name__ == "__main__":

@@ -20,10 +20,10 @@
         printf '%s  %s\n' "$hash" "$file" | sha256sum --check --status ||
             { echo "Version mismatch: $file. Download install.sh again." >&2; exit 1; }
     done <<'SHA256'
-92f0e80bc74f2af8cc3fe0fbca489d164871fd2210d2f8f78785b052a3e3f474  install.py
-cc1605405c32cbe32ba4ce270d2dc8c6dd4787744aeaa4b5cec2bdff92ed1e54  security.py
-9531a61b7e504073346078fbe051e7fbd5f03f03cd3ba34e83d28eec6a5f8c17  guardian.py
-ff1cfab1a10468bdf4042d9a63dc1f58aa2487ed0c2b880c8803b7c31cc4a63d  release.py
+d34e5ae1886fd900e71fd7b369fc1bfee9c37020a6d921346b5183c49f6d780e  install.py
+bc0e980f6d07f85c1261085be902b057e34c1afcb74635d38fe922663e9fcbc3  security.py
+abe256d5ac375958b94f2196ce4237d5cae570fabeac7505316b62fc42048325  guardian.py
+4bdb3a0f920d58b13478d0cf4b901e8254e89dee1aea3586f6f3a683ae16231b  release.py
 f6c30f5352758ffa54040ba29ae3338a43c05d1291a8bb8281acb0aa05f1facd  mt_health.py
 SHA256
     chmod 644 ./*.py

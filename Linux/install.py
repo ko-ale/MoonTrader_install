@@ -11,17 +11,19 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import security as sec
-from guardian import META, ROLES, processes
+from guardian import META, PAIR, ROLES, processes
 
 LIB = Path("/usr/local/lib/moontrader")
 UNIT = Path("/etc/systemd/system/mtguardian.service")
 SESSION = UNIT.with_name("moontrader-session.service")
 COMMAND = Path("/usr/local/bin/MoonTrader")
+NEEDRESTART = Path("/etc/needrestart/conf.d/moontrader.conf")
 LANG = 0
 
 
@@ -133,8 +135,33 @@ def apt(*args):
     )
 
 
+def apt_update(timeout=600):
+    # DPkg::Lock::Timeout does not cover the package lists. cloud-init often holds them on a new VPS.
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            with open("/var/lib/apt/lists/lock", "a") as f:
+                fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return apt("update")
+        except (BlockingIOError, subprocess.CalledProcessError) as err:
+            busy = isinstance(err, BlockingIOError)
+            if time.monotonic() >= deadline or not (busy or lists_locked()):
+                raise
+        print("Waiting for another APT process", flush=True)
+        time.sleep(5)
+
+
+def lists_locked():
+    with open("/var/lib/apt/lists/lock", "a") as f:
+        try:
+            fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+    return False
+
+
 def dependencies(*extra):
-    apt("update")
+    apt_update()
     apt("install", "fail2ban", "python3-systemd", *extra)
 
 
@@ -185,23 +212,33 @@ def secure(s):
             "En cinco minutos entra con clave en otra terminal y confirma. Si no, se restaurarán SSH y UFW.",
         ),
     )
-    sec.fail2ban(port)
+    sec.fail2ban(port, s.remote)
 
 
-def session_unit(user):
+def session_paths(role):
+    """The pair gets one tmux server and one unit per process, so neither can take down the other."""
+    if role != "duo":
+        return {None: SESSION}
+    return {key: UNIT.with_name(f"moontrader-session-{key}.service") for key in PAIR}
+
+
+def session_unit(user, key=None):
+    server = "moontrader-" + key if key else "moontrader"
     return (
         sec.HEADER
         + f"""[Unit]
-Description=MoonTrader isolated tmux server
+Description=MoonTrader isolated tmux server ({server})
 After=local-fs.target
 
 [Service]
-Type=oneshot
+Type=forking
 User={user}
 WorkingDirectory=~
 UMask=0077
-RemainAfterExit=yes
-ExecStart=/usr/bin/tmux -L moontrader -f /dev/null new-session -d -s base /usr/bin/sleep infinity
+Restart=always
+RestartSec=1
+OOMPolicy=continue
+ExecStart=/usr/bin/tmux -L {server} -f /dev/null new-session -d -s base /usr/bin/sleep infinity
 
 [Install]
 WantedBy=multi-user.target
@@ -209,13 +246,14 @@ WantedBy=multi-user.target
     )
 
 
-def guardian_unit(user):
+def guardian_unit(user, role):
+    units = " ".join(p.name for p in session_paths(role).values())
     return (
         sec.HEADER
         + f"""[Unit]
 Description=MoonTrader Guardian
-Wants=network-online.target moontrader-session.service
-After=network-online.target moontrader-session.service
+Wants=network-online.target {units}
+After=network-online.target {units}
 
 [Service]
 User={user}
@@ -316,6 +354,8 @@ def plan(s, mode):
     if mode == 2:
         opts["url"] = input("HTTPS .tar.xz [MoonTrader CDN] > ").strip().replace("?dl=0", "?dl=1")
         sec.require(not opts["url"] or opts["url"].startswith("https://"), "Use HTTPS")
+        opts["sha256"] = input("SHA-256 [Enter = skip] > ").strip().lower()
+        sec.require(re.fullmatch(r"([0-9a-f]{64})?", opts["sha256"]), "Invalid SHA-256")
     sec.require(
         not (processes() and (not current or mode == 5)),
         "Stop the application before migration or binary update. No stop performed.",
@@ -330,14 +370,24 @@ def install_services(meta):
         not legacy or ("MTGuardian" in UNIT.read_text() and not processes()),
         "Review existing Guardian unit",
     )
+    sessions = session_paths(meta["role"])
+    for p in {SESSION, *sessions.values()}:
+        sec.require(
+            not p.exists() or p.read_text().startswith(sec.HEADER), "Custom session unit " + p.name
+        )
+    # Test builds kept the pair in one shared unit. Its live processes cannot be moved.
+    shared = SESSION not in sessions.values() and SESSION.exists()
     sec.require(
-        not SESSION.exists() or SESSION.read_text().startswith(sec.HEADER), "Custom session unit"
+        not (shared and processes()), "Stop both roles once to split the shared tmux service"
     )
     sec.require(
         not COMMAND.exists() or str(LIB / "guardian.py") in COMMAND.read_text(),
         "Custom MoonTrader launcher",
     )
     files = [UNIT, SESSION, META, COMMAND, LIB / "guardian.py", LIB / "mt_health.py"]
+    files += [p for p in sessions.values() if p != SESSION]
+    if NEEDRESTART.parent.is_dir():
+        files.append(NEEDRESTART)
     was_enabled = (
         sec.run("systemctl", "is-enabled", "mtguardian", check=False, stderr=subprocess.DEVNULL)
         == "enabled"
@@ -354,11 +404,19 @@ def install_services(meta):
         for p in (LIB / "guardian.py", LIB / "mt_health.py"):
             sec.atomic(p, (HERE / p.name).read_text(), 0o644)
         sec.atomic(META, json.dumps(meta) + "\n", 0o644)
-        sec.atomic(UNIT, guardian_unit(user), 0o644)
-        sec.atomic(SESSION, session_unit(user), 0o644)
+        sec.atomic(UNIT, guardian_unit(user, meta["role"]), 0o644)
+        for key, p in sessions.items():
+            sec.atomic(p, session_unit(user, key), 0o644)
+        if NEEDRESTART in files:
+            # A library update must not restart tmux together with the running application.
+            sec.atomic(NEEDRESTART, "$nrconf{override_rc}{qr(^moontrader-session)} = 0;\n", 0o644)
+        if shared:
+            sec.run("systemctl", "disable", "--now", SESSION.name, stderr=subprocess.DEVNULL)
+            SESSION.unlink()
         sec.atomic(COMMAND, f'#!/bin/sh\nexec /usr/bin/python3 -I {LIB}/guardian.py "$@"\n', 0o755)
         sec.run("systemctl", "daemon-reload")
-        sec.run("systemctl", "enable", "--now", SESSION.name)
+        for p in sessions.values():
+            sec.run("systemctl", "enable", "--now", p.name)
         if meta["guardian"]:
             sec.run("systemctl", "enable", UNIT.name)
             sec.run("systemctl", "restart", UNIT.name)
@@ -375,11 +433,13 @@ def install_services(meta):
                 link.symlink_to(COMMAND)
                 link.replace(old)
     except BaseException:
-        for unit in (UNIT, SESSION):
+        for unit in (UNIT, *sessions.values()):
             if not (backup / unit.name).exists() and unit.exists():
                 sec.run("systemctl", "disable", "--now", unit.name, check=False)
         sec.restore(backup, files)
         sec.run("systemctl", "daemon-reload")
+        if shared:
+            sec.run("systemctl", "enable", "--now", SESSION.name, check=False)
         if UNIT.exists():
             sec.run("systemctl", "enable" if was_enabled else "disable", UNIT.name, check=False)
             sec.run("systemctl", "restart" if running else "stop", UNIT.name, check=False)
@@ -387,20 +447,31 @@ def install_services(meta):
 
 
 def maintenance(s, mode):
+    if mode in (3, 6) and processes("core"):
+        # Both the trading core and Watchdog run as MTCore. Warn even if we
+        # cannot determine the mode of an existing or unmanaged process.
+        warning = tr(
+            "MTCore работает. При обрыве связи Watchdog может закрыть позиции и отменить ордера. Для продолжения введи YES",
+            "MTCore is running. A disconnect can cause Watchdog to close positions and cancel orders. Type YES to continue",
+            "MTCore працює. Через розрив зв’язку Watchdog може закрити позиції та скасувати ордери. Для продовження введи YES",
+            "MTCore está activo. Si se corta la conexión, Watchdog puede cerrar posiciones y cancelar órdenes. Escribe YES para continuar",
+        )
+        sec.require(input(warning + " > ").strip() == "YES", "Cancelled")
     if mode == 8:
         sec.verify_ssh(s, s.port)
         sec.require(sec.fw_ok(s.port, 4242), "UFW policy or ports")
         sec.check_jail(s.port)
         current = read_meta()
         if current:
-            sec.require(sec.active(SESSION.name), "tmux service inactive")
+            for p in session_paths(current["role"]).values():
+                sec.require(sec.active(p.name), "tmux service inactive " + p.name)
             if current["guardian"]:
                 sec.require(sec.active(UNIT.name), "Guardian inactive")
             subprocess.run([COMMAND, "--status"], check=True)
         return
     if mode == 7:
         dependencies()
-        sec.fail2ban(s.port)
+        sec.fail2ban(s.port, s.remote)
         return
     if mode == 6:
         secure(s)
@@ -431,7 +502,7 @@ def maintenance(s, mode):
         sec.verify_ssh(s, s.port)
         dependencies("tmux")
         apt("upgrade")
-        sec.fail2ban(s.port)
+        sec.fail2ban(s.port, s.remote)
     result = operator(meta["user"], opts)
     if result:
         print(result.strip())
@@ -444,7 +515,9 @@ def maintenance(s, mode):
                 "Перший запуск вручну",
                 "Primer inicio manual",
             ),
-            "→ MoonTrader  |  Ctrl+B, D  |  MoonTrader --attach  |  MoonTrader --status",
+            "→ MoonTrader watchdog  |  Ctrl+B, D  |  MoonTrader monitor  |  Ctrl+B, D  |  MoonTrader --status"
+            if meta["role"] == "duo"
+            else "→ MoonTrader  |  Ctrl+B, D  |  MoonTrader --attach  |  MoonTrader --status",
         )
     else:
         subprocess.run([COMMAND, "--status"], check=True)

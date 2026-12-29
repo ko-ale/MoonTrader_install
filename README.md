@@ -1,14 +1,14 @@
 # MoonTrader_install
 
-Ветка `master` этого форка содержит установщик MoonTrader и Guardian для выделенного Linux-сервера. Исходный проект [SlippingForest/MoonTrader_install](https://github.com/SlippingForest/MoonTrader_install) переведён автором в архив. Изменения этого форка относятся к каталогу Linux. Скрипты Windows Server и macOS оставлены без изменений.
+Форк [SlippingForest/MoonTrader_install](https://github.com/SlippingForest/MoonTrader_install). Для Linux используется Bash-установщик на основе [оригинала 42af79d](https://github.com/SlippingForest/MoonTrader_install/blob/42af79d8ee669d6710ee0400e9c9f58a04d20955/Linux/install.sh). Guardian и мониторинг процессов взяты из этого форка. Изменения не затрагивают Windows Server и macOS.
 
-[Инструкция для Linux](Linux/README.md) · [English guide](Linux/README_EN.md) · [Проверка изменений](Linux/tests/REVIEW.md)
+[Linux по-русски](Linux/README.md) · [Linux in English](Linux/README_EN.md) · [Тесты](Linux/tests/REVIEW.md)
 
-Для новой установки нужны доступ по SSH-ключу, права root, рабочий systemd и возможность открыть второе SSH-соединение для проверки. Перед изменением порта проверь облачный firewall и доступ к консоли провайдера.
+Для первого прогона используй отдельный подготовленный VPS без торговых ключей. Проверь код перед запуском. Команда выполняет текущую версию ветки master с правами root.
 
 ```bash
 sudo su
 wget -O - https://raw.githubusercontent.com/ko-ale/MoonTrader_install/master/Linux/install.sh | bash <(cat) </dev/tty
 ```
 
-Команда выполняет текущую версию из изменяемой ветки с правами root. Проверь код перед запуском. Для первого прогона используй отдельный VPS без торговых ключей.
+По умолчанию выбран MTCore с Guardian. Первый запуск вручную командой `MoonTrader`. Настрой SSH и сетевые правила отдельно до установки. Установщик не удаляет предыдущую установку. Для обновления только Guardian в совместимом форке есть отдельный [режим обслуживания](Linux/README.md#обслуживание).

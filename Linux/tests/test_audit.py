@@ -164,10 +164,10 @@ class Recovery(Duo):
             rec = dict(boot=g.BOOT, role=guard.role, pid=2**22 + 5, start=1, since=1, server="50")
             g.save({"running": rec}, guard.key)
 
-    def test_only_watchdog_restarts_without_marker(self):
+    def test_watchdog_and_monitor_restart_without_marker(self):
         self.assertIn("RESTART", self.w.step()[0])
-        self.assertIn("Manual start", self.m.step()[0])
-        self.m.start.assert_not_called()
+        self.assertIn("RESTART", self.m.step()[0])
+        self.m.start.assert_called_once()
 
     def test_core_never_restarts_after_tmux_loss(self):
         self.settings.write_text("MT_ROLE=core\nMT_CORE_DIR=/x\nMT_CORE_ARGS=--no-update\n")

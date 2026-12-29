@@ -295,6 +295,7 @@ class Guardian:
         ensure(role in members(self.selection), "Role is not installed")
         self.key = role if self.selection == "duo" else None
         ensure((self.settings.get("MT_ROLE") == "duo") == bool(self.key), "Duo settings mismatch")
+        ensure(self.settings.get("MT_ROLE", self.selection) == self.selection, "Mode mismatch")
         self.args = arguments(self.settings, role)
         self.exe = binary(self.settings, role)
         self.tracking = None
@@ -395,6 +396,11 @@ class Guardian:
                 "Missing default profile",
             )
         args = list(self.args)
+        # Upstream allows a manual plain MoonTrader launch. The settings file
+        # controls supervised restarts. Watchdog never drops its mode flags.
+        if (not auto and not no_update and self.role == "core"
+                and self.settings.get("MT_MANUAL_CORE") == "plain" and args == ["--no-update"]):
+            args = []
         if no_update:
             ensure(self.role != "monitor", "--no-update is an MTCore option")
             if "--no-update" not in args:
@@ -520,9 +526,10 @@ class Guardian:
         save(state, self.key)  # no repeated launch on ambiguous exit or failed start
         reboot = BOOT != rec["boot"]
         crashed = not reboot and marker(rec)
-        # The pair must also survive the loss of tmux. A trading core still needs the operator.
-        lost = self.role in PAIR and rec.get("server") not in (None, host)
-        if not (reboot or crashed or lost or self.role == "watchdog"):
+        # BotClient can exit without a crash marker (including SIGKILL/OOM).
+        # Only recover a previously managed process, after the explicit stop,
+        # ownership, conflict and stale-pane checks above. Keep core conservative.
+        if not (reboot or crashed or self.role in ("watchdog", "monitor")):
             return ["WARN process ended without crash marker. Manual start required."]
         history = allowed(state.get("restarts", []), time.time())
         if len(history) >= 3:
@@ -532,10 +539,12 @@ class Guardian:
         try:
             self.start(state, auto=True)
         except (RuntimeError, subprocess.SubprocessError, OSError, KeyError):
-            return ["WARN automatic start failed. Check settings, binary and profile."]
+            return ["WARN automatic start failed. Check the console and settings before starting manually."]
         if reboot:
             return ["START after reboot"]
-        return ["RESTART after crash marker" if crashed else "RESTART after unexpected exit"]
+        cause = "crash marker" if crashed else "unexpected exit"
+        pid = state.get("running", {}).get("pid", "?")
+        return [f"RESTART after {cause}. Attempt {len(history) + 1}/3, PID {pid}"]
 
     def status(self):
         rec = read_state(self.key).get("running")

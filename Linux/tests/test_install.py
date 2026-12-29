@@ -10,6 +10,8 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import call, patch
 
+import sys
+sys.path.insert(0, str(Path(__file__).parent / "legacy"))
 import manifest
 
 import guardian as g
@@ -273,7 +275,7 @@ class Supervisor(Sandbox):
         self.start.assert_called_once()
 
     def test_no_marker(self):
-        # Only Watchdog restarts without a marker. See test_audit.py.
+        # An ordinary trading core still requires a marker. See test_audit.py.
         self.guard.role = "core"
         self.mark.return_value = False
         self.assertTrue(self.guard.step()[0].startswith("WARN"))

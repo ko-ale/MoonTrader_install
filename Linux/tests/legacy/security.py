@@ -1,3 +1,7 @@
+# Historical regression fixture from 906dac4. Never load from the installer.
+if __name__ == "__main__":
+    raise SystemExit("Test fixture only. Use Linux/install.sh")
+
 """Root-only SSH, UFW and Fail2Ban operations for Debian/Ubuntu."""
 
 import ast
@@ -555,9 +559,3 @@ def fail2ban(port, remote):
             if not was_enabled:
                 run("systemctl", "disable", "fail2ban", check=False)
         raise
-
-
-if __name__ == "__main__":
-    os.environ.update(PATH="/usr/sbin:/usr/bin:/sbin:/bin", LC_ALL="C")
-    require(os.geteuid() == 0, "root required")
-    {"rollback": rollback, "confirm": confirm}[sys.argv[1]](Path(__file__).resolve().parent)

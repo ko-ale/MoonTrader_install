@@ -1,3 +1,7 @@
+# Historical regression fixture from 906dac4. Never load from the installer.
+if __name__ == "__main__":
+    raise SystemExit("Test fixture only. Use Linux/install.sh")
+
 #!/usr/bin/python3 -I
 """Interactive Linux installation, maintenance and migration."""
 
@@ -556,12 +560,3 @@ def main():
                 "El sistema solicita reiniciar. Programa el reinicio manualmente.",
             )
         )
-
-
-if __name__ == "__main__":
-    try:
-        main()
-    except (KeyboardInterrupt, EOFError):
-        sys.exit("Cancelled")
-    except (OSError, ValueError, RuntimeError, KeyError, subprocess.SubprocessError) as e:
-        sys.exit("ERROR / " + str(e))

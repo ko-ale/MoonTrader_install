@@ -6,7 +6,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "install.sh"
-modules = ["install.py", "security.py", "guardian.py", "release.py", "mt_health.py"]
+modules = ["guardian.py", "mt_health.py"]
 
 
 def rendered():

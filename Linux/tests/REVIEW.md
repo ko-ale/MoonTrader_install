@@ -1,41 +1,27 @@
-# Независимое ревью Linux-установщика
+# Linux installer checks
 
-Проведи ревью текущего коммита по сравнению с исходной версией 42af79d8ee669d6710ee0400e9c9f58a04d20955. Читай только код этого форка и общедоступную документацию. Ничего не публикуй, не подключайся к рабочим VPS, не запускай торговые бинарники и не отправляй сообщения в Telegram. Для системных проверок используй только одноразовую виртуальную машину без реальных ключей или аккаунтов. Заменяй MTCore и BotClient локальными процессами-имитаторами.
-
-## Первый сценарий для ревью
-
-Основной сценарий — чистая Ubuntu 24.04, обычный SSH-пользователь с ключом, затем `sudo su`. Отдельно проверь изменения относительно `b04fad7d3987d592cfabdf453d9475d4648c22e6`. Репозиторий доступен только для чтения. Не используй рабочие VPS, реальные профили, лицензии, токены и аккаунты.
-
-Проверь быструю и свою установку с выбором роли 4 «Watchdog + Telegram Bot Monitor». Убедись, что обычное торговое ядро не стартует, Watchdog получает оба флага, а BotClient работает в своём каталоге. Проверь оба порядка запуска, точные цели tmux, конфликт постороннего процесса, отдельную остановку, крах с маркером и без него, перезагрузку с одной и двумя ролями. Проверь обновление Guardian при работающей паре, сохранение PID и настроек, запрет подмены файлов при работающей роли и отказ при неполном архиве. Оцени риски общего пользователя, профилей, портов и доступа к ключам. Прогони одиночные роли на регрессии.
-
-## Локальные проверки
-
-В каталоге Linux от обычного пользователя выполни
+From the Linux directory, use an ordinary account with Bash, Python 3.10+, xz, a C compiler and tmux. No broker account, API credentials or VPS access is needed for offline tests.
 
 ```bash
 bash -n install.sh
 shellcheck install.sh
 python3 -B tests/manifest.py --check
 python3 -B -m unittest discover -s tests -v
-test_dir=$(mktemp -d)
-python3 -B tests/bundle.py > "$test_dir/duo.sh"
-bash -n "$test_dir/duo.sh"
-shellcheck "$test_dir/duo.sh"
-bash "$test_dir/duo.sh" --self-test
+python3 -B tests/bundle.py > /tmp/mt-test.sh
+bash /tmp/mt-test.sh --check
+bash /tmp/mt-test.sh --self-test
 ```
 
-Сравни пересобранный файл с переданным при его наличии. Укажи все пропуски тестов, особенно TmuxPair и SelfRestart. Для этих групп нужны tmux и cc в одноразовой Linux VM. Проверка с имитаторами не подтверждает совместимость настоящих программ. Не запускай режим --install при ревью.
+Run `python3 -B tests/manifest.py` after changing guardian.py or mt_health.py. Commit the new checksums and modules together.
 
-## Обязательные сценарии
+test_bash.py exercises the Bash functions in a temporary directory. The process tests use disposable local executables and a simulated transport or a private tmux socket. Check all skips. The legacy directory holds the previous installer logic for historical regression tests only. No production path downloads or invokes those files.
 
-1. Проверь выполнение через `bash <(cat) </dev/tty`, обрыв загрузки, смешение версий и запуск без root. Проверь границу привилегий между root и владельцем программы, пути к файлам, ссылки, архивы и отсутствие секретов в логах.
-2. Проверь вход под обычным пользователем с `sudo su`, прямой вход root, уже запрещённый root, отсутствие ключа, парольную сессию и отсутствие записи в journal. До подтверждения ключа ничего в системной конфигурации меняться не должно.
-3. Прогони текущий и нестандартный SSH-порты с ssh.service и ssh.socket. Смоделируй ограниченный внешний firewall, занятый порт, конфликтующий Include, отказ reload и обрыв SSH. Проверь откат по таймеру и невозможность подтвердить старым соединением. Убедись, что ограничения по IP и чужие правила не расширяются.
-4. Воспроизведи старый jail.local с запятыми, корректный файл и неизвестные настройки. Проверь живую службу, действие и порт, параметры 3/3600/86400, запуск после перезагрузки и откат при отказе. Не блокируй адрес администратора.
-5. Для каждой роли проверь первый запуск, ручную остановку, обновление управляющей службы на ходу, перезагрузку сервера и обновление остановленного приложения. Сравни PID, аргументы, профиль, хеш настроек и права до и после. Для BotClient проверь рабочий каталог и отсутствие запуска MTCore. Для Watchdog проверь сохранение --watchdog-mode, --no-update и дополнительных флагов.
-6. Проверь конфликт процессов, повторное использование PID, чужую панель tmux, отсутствие маркера, старый маркер, ограничение рестартов, отсутствие профиля, ошибку 162, задержки и ротацию логов. Потеря сигнала мониторинга не должна останавливать торговое ядро.
-7. Сопоставь меню, документацию и реальное поведение. Отдельно оцени старые установки с iptables-persistent и активным Guardian.
+## Disposable VPS
 
-## Формат ответа
-
-Сначала дай вердикт о готовности к пробному запуску на пустом VPS. Для каждой проблемы укажи критичность, файл и строки, воспроизводимые условия, последствия, минимальную правку и регрессионный тест. Отдели подтверждённые дефекты от гипотез. В конце перечисли выполненные проверки, непроверенные сценарии и условия безопасного перехода на рабочие серверы.
+1. Prepare SSH and a firewall separately. Record the SSH port and firewall state. Do not use a production account or trading keys.
+2. Run the Bash installer. Confirm that existing profiles abort a fresh install and that a failed download leaves no partial MoonTrader directory.
+3. Check `fail2ban-client status sshd` and verify the SSH action port. Confirm that SSH and firewall settings remain under the external setup tool.
+4. On separate clean snapshots, exercise all four modes. Check permissions, arguments, working directories and the first interactive launch. Verify that only ordinary MTCore automatic recovery requires a default profile.
+5. Check detaching, reconnecting and stopping. Confirm that --stop suppresses recovery. With disposable BotClient processes only, check recovery after an unexpected exit without a crash file. In paired mode verify that the Watchdog PID does not change.
+6. Verify Telegram delivery and retries with a dedicated test bot. Confirm the per-process restart limit. Check startup after a reboot with one member deliberately stopped.
+7. Test --update-guardian. Compare settings and running application PIDs before and after the update. Never restart an active trading server for this test.

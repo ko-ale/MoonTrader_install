@@ -1,3 +1,7 @@
+# Historical regression fixture from 906dac4. Never load from the installer.
+if __name__ == "__main__":
+    raise SystemExit("Test fixture only. Use Linux/install.sh")
+
 """Install user-owned files with the privileges of the MoonTrader operator."""
 
 import hashlib
@@ -228,10 +232,3 @@ def main(opts):
             if not os.access(exe, os.X_OK):
                 g.ensure(not exe.is_symlink(), "Review binary symlink")
                 exe.chmod(0o700)
-
-
-if __name__ == "__main__":
-    try:
-        main(json.load(sys.stdin))
-    except Exception as e:
-        sys.exit(str(e) if isinstance(e, RuntimeError) else "Release failed: " + type(e).__name__)

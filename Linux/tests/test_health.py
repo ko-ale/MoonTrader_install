@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline tests. Use only a temporary log directory and one disposable sleep process."""
 
+import os
 import shutil
 import signal
 import subprocess
@@ -90,6 +91,8 @@ class Logs(unittest.TestCase):
             self.events(1, b"x" * 2200000 + b"\n" + hb(2)), ["WARN LOG_GAP", "INFO FIRST_HEARTBEAT"]
         )
 
+    @unittest.skipUnless(Path("/proc/self/stat").is_file() and os.getenv("MT_ISOLATED_LINUX_TESTS")=="1",
+                         "requires isolated Linux process tests")
     def test_stopped_process(self):
         child = self.d / "MTCore"
         shutil.copy(shutil.which("sleep"), child)

@@ -16,7 +16,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-from test_install import Sandbox
+from test_install import LIVE_TESTS, Sandbox, archive_member
 import guardian as g
 import install as app
 import release
@@ -73,6 +73,8 @@ class Duo(Sandbox):
                     for name, c in children.items()
                     if c.poll() is None and name == g.session_name(key)
                 )
+            elif op == "display-message":
+                rows = ""  # transport has no interactive console
             else:
                 self.assertEqual(op, "list-sessions")
                 rows = "base 50\n"
@@ -122,7 +124,7 @@ class PairConfig(Duo):
         self.mock(g, "marker", return_value=True)
         self.mock(g, "server_pid", return_value="50")
         for guard in (self.w, self.m):
-            rec = dict(boot=g.BOOT, role=guard.role, pid=991)
+            rec = dict(boot=g.BOOT, role=guard.role, pid=991, start=14, since=1, server="50")
             g.save(
                 dict(running=rec, restarts=[time.time()] * 3 if guard is self.w else []), guard.key
             )
@@ -132,7 +134,18 @@ class PairConfig(Duo):
         self.w.start.assert_not_called()
         self.m.start.assert_called_once()
         self.assertEqual(len(g.read_state("monitor")["restarts"]), 1)
-        self.assertEqual(len(g.read_state("watchdog")["restarts"]), 3)
+        state = g.read_state("watchdog")
+        self.assertEqual(len(state["restarts"]), 3)
+        self.assertEqual(state["running"]["pid"], 991)
+        self.assertIn("limit", state["hold"][-1])
+        new_guard = g.Guardian("watchdog", "duo")
+        self.mock(new_guard, "start")
+        self.assertEqual(new_guard.step(), [])  # persisted hold
+        new_guard.start.assert_not_called()
+        with patch.object(g.time, "time", return_value=time.time() + 601):
+            self.assertIn("RESTART", new_guard.step()[0])
+        new_guard.start.assert_called_once()
+        self.assertEqual(len(g.read_state("watchdog")["restarts"]), 1)
         self.assertFalse(self.state.exists())
 
     def test_old_boot_and_manual_stop(self):
@@ -142,7 +155,7 @@ class PairConfig(Duo):
         self.mock(g, "server_pid", return_value="50")
         self.mock(self.w, "start")
         self.mock(self.m, "start")
-        g.save({"running": dict(boot="old", pid=10, role="watchdog")}, "watchdog")
+        g.save({"running": dict(boot="old", pid=10, role="watchdog", start=4, since=1, server="50")}, "watchdog")
         g.save({}, "monitor")
         self.assertEqual(self.m.step(), [])
         self.assertIn("reboot", self.w.step()[0])
@@ -186,7 +199,7 @@ class PairConfig(Duo):
         def fixture(url, dest):
             with tarfile.open(dest, "w:xz") as tar:
                 for name in names:
-                    tar.add("/bin/true", arcname=name)
+                    archive_member(tar, name)
 
         self.mock(release, "download", side_effect=fixture)
         for names in [("MTCore",), ("BotClient/BotClient",)]:
@@ -204,25 +217,32 @@ class PairConfig(Duo):
     def test_role_specific_alerts_even_if_first_fails(self):
         self.mock(self.w, "step", side_effect=ValueError("private"))
         self.mock(self.m, "step", return_value=["WARN PROCESS_STOPPED"])
-        self.mock(g.time, "sleep", side_effect=StopIteration)
-        send = self.mock(g, "notify")
-        with self.assertRaises(StopIteration):
-            g.watch([self.w, self.m])
-        self.assertEqual(
-            [x.args[1] for x in send.call_args_list[-2:]],
-            [
-                "WARN Guardian check failed / Watchdog",
-                "WARN PROCESS_STOPPED / Telegram Bot Monitor",
-            ],
+        notices = g.Notices(dict(TG_API_TOKEN="1:fixture", TG_CHAT_ID="17"))
+        notices._dispatch = notices._send
+        send = self.mock(g, "deliver", return_value=(True, 0))
+        failed = set()
+        output = io.StringIO()
+        with redirect_stdout(output):
+            for _ in range(2):
+                g.watch_cycle([self.w, self.m], failed, notices)
+        self.assertEqual(failed, {"watchdog"})
+        self.assertIn("WARN Guardian check failed / Watchdog", output.getvalue())
+        self.assertIn("WARN PROCESS_STOPPED / Telegram Bot Monitor", output.getvalue())
+        self.assertNotIn("private", output.getvalue())
+        send.assert_called_once_with(
+            "1:fixture", "17",
+            "MoonTrader\n🔴 Guardian cannot check Watchdog\n🔴 BotClient paused",
         )
 
 
 @unittest.skipUnless(
-    sys.platform == "linux" and shutil.which("cc"),
-    "requires Linux and cc",
+    LIVE_TESTS and shutil.which("cc"),
+    "requires MT_ISOLATED_LINUX_TESTS=1 on isolated Linux with cc",
 )
 class ProcessPair(Duo):
     """Real processes and /proc with a test double for the tmux transport."""
+
+    process_test = True
 
     def setUp(self):
         super().setUp()
@@ -247,7 +267,8 @@ class ProcessPair(Duo):
 
     def test_boot_with_both_roles_and_live_guardian_update(self):
         for key in g.PAIR:
-            g.save({"running": {"pid": 992, "boot": "previous", "role": key}}, key)
+            rec = dict(pid=992, boot="previous", role=key, since=1, start=10, server="50")
+            g.save({"running": rec}, key)
         for guard in (self.w, self.m):
             self.assertIn("reboot", guard.step()[0])
         before = self.cli("--status")

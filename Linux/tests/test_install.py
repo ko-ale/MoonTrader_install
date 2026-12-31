@@ -11,25 +11,53 @@ from pathlib import Path
 from unittest.mock import call, patch
 
 import sys
-sys.path.insert(0, str(Path(__file__).parent / "legacy"))
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE), str(HERE / "legacy"), str(HERE.parent)]
 import manifest
 
-import guardian as g
+# The module reads the Linux boot ID at import. Simulate it even on Linux.
+with patch.object(Path, "read_text", return_value="offline-test-boot"):
+    import guardian as g
 import install as app
 import release
 import security as sec
 
 
+LIVE_TESTS = sys.platform == "linux" and os.environ.get("MT_ISOLATED_LINUX_TESTS") == "1"
+# Only the declared header is needed for the unpacker's machine validation.
+# The resulting fixtures contain no program or instructions.
+ELF_HEADER = b"\x7fELF\x02\x01" + bytes(12) + (62).to_bytes(2, "little")
+
+
+def archive_member(tar, name):
+    item = tarfile.TarInfo(name)
+    item.size = len(ELF_HEADER)
+    tar.addfile(item, io.BytesIO(ELF_HEADER))
+
+
 class Sandbox(unittest.TestCase):
+    process_test = False
+
     def setUp(self):
         d = tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)
-        home = Path(d.name)
+        home = Path(d.name).resolve()
         self.root = home
         self.data = home / "MTGuardian"
         self.data.mkdir()
         self.settings = self.data / "MTGuardian.settings"
         self.state = self.data / "state"
+        self.mock(release.platform, "machine", return_value="x86_64")
+        self.mock(sec, "BOOT_REVERT", home / "mt-revert-boot.service")
+        self.mock(sec, "MAIN", home / "sshd_config")
+        self.mock(sec, "UFW", [home / "fw.rules"])
+        self.mock(sec, "run", side_effect=AssertionError("unexpected administrative command"))
+        self.mock(g.urllib.request, "build_opener", side_effect=AssertionError("unexpected network operation"))
+        if not self.process_test:
+            self.mock(g.health, "identity", side_effect=ProcessLookupError)
+            self.mock(g, "command_line", side_effect=ProcessLookupError)
+            self.mock(g, "processes", return_value=[])
+            self.mock(g, "tmux", side_effect=AssertionError("unexpected tmux call"))
         self.mock(g, "HOME", home)
         self.mock(g, "DATA", self.data)
         self.mock(g, "SETTINGS", self.settings)
@@ -143,12 +171,14 @@ class Security(Sandbox):
             app.main()
 
     def test_bootstrap(self):
-        self.assertEqual(manifest.SCRIPT.read_text(), manifest.rendered())
-        subprocess.run(["bash", "-n", manifest.SCRIPT], check=True)
-        if os.getuid():
-            r = subprocess.run(["bash", manifest.SCRIPT], capture_output=True)
-            self.assertNotEqual(r.returncode, 0)
-            self.assertIn(b"root required", r.stderr)
+        self.assertTrue(manifest.check())
+        env = {"PATH": "/usr/bin:/bin", "HOME": str(self.root)}
+        subprocess.run(["bash", "-n", manifest.SCRIPT], check=True, env=env)
+        r = subprocess.run(
+            ["bash", manifest.SCRIPT], capture_output=True, stdin=subprocess.DEVNULL,
+            timeout=5, cwd=self.root, env=env,
+        )
+        self.assertEqual(r.returncode, 2)  # a role must be selected explicitly
 
 
 class Settings(Sandbox):
@@ -193,10 +223,11 @@ class Settings(Sandbox):
 
     def test_telegram_failure_does_not_log_credentials(self):
         token = "123:fixture"
-        self.mock(g.urllib.request, "build_opener", side_effect=ValueError(token))
+        opener = self.mock(g.urllib.request, "build_opener", side_effect=ValueError(token))
         out = io.StringIO()
         with redirect_stdout(out):
-            g.notify({"TG_API_TOKEN": token, "TG_CHAT_ID": "1"}, "WARN")
+            self.assertEqual(g.deliver(token, "1", "fixture"), (False, 0))
+        opener.assert_called_once()
         self.assertNotIn(token, out.getvalue())
 
     def test_update_keeps_role(self):
@@ -225,7 +256,7 @@ class Archive(Sandbox):
             info = tarfile.TarInfo(name)
             info.type = kind
             info.mode = 0o644
-            data = Path("/bin/true").read_bytes()
+            data = ELF_HEADER
             info.size = len(data)
             tar.addfile(info, io.BytesIO(data))
         return p
@@ -267,7 +298,8 @@ class Supervisor(Sandbox):
         self.host = self.mock(g, "server_pid", return_value="50")
         self.mark = self.mock(g, "marker", return_value=True)
         self.start = self.mock(self.guard, "start")
-        g.save({"running": {"pid": 123, "boot": g.BOOT}})
+        self.record = dict(pid=123, boot=g.BOOT, start=17, since=10, role="watchdog", server="50")
+        g.save({"running": self.record})
 
     def test_restart_once(self):
         self.guard.step()
@@ -275,11 +307,23 @@ class Supervisor(Sandbox):
         self.start.assert_called_once()
 
     def test_no_marker(self):
-        # An ordinary trading core still requires a marker. See test_audit.py.
-        self.guard.role = "core"
+        self.settings.unlink()
+        release.initialize(dict(self.opts, role="core"))
+        guard = g.Guardian("core")
+        start = self.mock(guard, "start")
         self.mark.return_value = False
-        self.assertTrue(self.guard.step()[0].startswith("WARN"))
-        self.start.assert_not_called()
+        rec = dict(self.record, role="core")
+        g.save({"running": rec})
+        with redirect_stdout(io.StringIO()):
+            self.assertIn("no saved default profile", guard.step()[0])
+            self.assertEqual(guard.step(), [])
+            start.assert_not_called()
+            self.assertEqual(g.read_state()["running"], rec)
+            profile = Path(guard.settings["MT_DEFAULT_PROFILE_CONFIG"])
+            profile.parent.mkdir(parents=True)
+            profile.write_text("test")
+            self.assertIn("UNMARKED_EXIT", guard.step()[0])
+        start.assert_called_once_with(g.read_state(), auto=True, no_update=True)
 
     def test_manual_stop(self):
         self.mock(self.guard, "matches", return_value=True)
@@ -309,7 +353,7 @@ class Supervisor(Sandbox):
         self.start.assert_not_called()
 
     def test_reboot_armed_only(self):
-        g.save({"running": {"pid": 123, "boot": "previous"}})
+        g.save({"running": dict(self.record, boot="previous")})
         self.guard.step()
         self.start.assert_called_once()
         self.mark.assert_not_called()
@@ -405,6 +449,12 @@ class Additional(Sandbox):
         (self.root / "MoonTrader/BotClient").mkdir(parents=True)
         exe = self.root / "MoonTrader/BotClient/BotClient"
         exe.touch()
+        # Simulate the case-sensitive Linux filesystem on a case-insensitive host.
+        lower = self.root / "moontrader"
+        if lower.exists() and lower.samefile(self.root / "MoonTrader"):
+            exists = Path.exists
+            self.mock(Path, "exists", autospec=True,
+                      side_effect=lambda p: p != lower and exists(p))
         self.assertTrue(release.probe()["binary"])
         release.initialize(dict(self.opts, role="monitor"))
         self.assertEqual(g.Guardian("monitor").exe, exe)

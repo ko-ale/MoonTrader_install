@@ -1,27 +1,25 @@
-# Linux installer checks
+# Linux pilot checks
 
-From the Linux directory, use an ordinary account with Bash, Python 3.10+, xz, a C compiler and tmux. No broker account, API credentials or VPS access is needed for offline tests.
+Use a clean checkout. From the repository root, run the following commands.
 
 ```bash
+cd Linux
 bash -n install.sh
-shellcheck install.sh
-python3 -B tests/manifest.py --check
+python3 -IB tests/manifest.py --check
+python3 -IB tests/check_firstboot.py
+python3 -IB tests/check_setup.py
+python3 -IB tests/check_notifications.py
 python3 -B -m unittest discover -s tests -v
-python3 -B tests/bundle.py > /tmp/mt-test.sh
-bash /tmp/mt-test.sh --check
-bash /tmp/mt-test.sh --self-test
 ```
 
-Run `python3 -B tests/manifest.py` after changing guardian.py or mt_health.py. Commit the new checksums and modules together.
+Review skipped tests separately. The notification check and unittest discovery can cover the same tests. Run integration checks that require `MT_ISOLATED_LINUX_TESTS=1` only in a disposable Linux environment with a C compiler, GNU tar, GNU coreutils, Perl and tmux. Never point them at production sessions, credentials or trading data.
 
-test_bash.py exercises the Bash functions in a temporary directory. The process tests use disposable local executables and a simulated transport or a private tmux socket. Check all skips. The legacy directory holds the previous installer logic for historical regression tests only. No production path downloads or invokes those files.
+After editing a payload file, review the change and run `python3 -IB tests/manifest.py` from Linux to regenerate SHA256SUMS and the manifest pin in launch.py. Rerun checks, publish the reviewed commit and generate new Termius snippets.
 
-## Disposable VPS
+## Pilot acceptance
 
-1. Prepare SSH and a firewall separately. Record the SSH port and firewall state. Do not use a production account or trading keys.
-2. Run the Bash installer. Confirm that existing profiles abort a fresh install and that a failed download leaves no partial MoonTrader directory.
-3. Check `fail2ban-client status sshd` and verify the SSH action port. Confirm that SSH and firewall settings remain under the external setup tool.
-4. On separate clean snapshots, exercise all four modes. Check permissions, arguments, working directories and the first interactive launch. Verify that only ordinary MTCore automatic recovery requires a default profile.
-5. Check detaching, reconnecting and stopping. Confirm that --stop suppresses recovery. With disposable BotClient processes only, check recovery after an unexpected exit without a crash file. In paired mode verify that the Watchdog PID does not change.
-6. Verify Telegram delivery and retries with a dedicated test bot. Confirm the per-process restart limit. Check startup after a reboot with one member deliberately stopped.
-7. Test --update-guardian. Compare settings and running application PIDs before and after the update. Never restart an active trading server for this test.
+1. Generate both snippets from the exact published commit. Check their Bash syntax. Check that unknown installations are skipped and that inspection makes no application changes.
+2. On an eligible pilot, compare application PIDs and session units before and after the Guardian update. Inspect the backup and confirm a second run is idempotent. Verify rollback using an isolated failure test.
+3. For Duo, check both profile prompts, fresh Watchdog heartbeat, BotClient profile persistence, a private Telegram command and connected cores. For Core, check heartbeat progression and mode.
+4. On a clean test VPS, verify automatic APT settings, both APT timers, all four needrestart exclusions, SSH protection and the first boot after reboot. Use a disposable system for restart and outage simulations.
+5. Check warning deduplication after a Guardian restart and recovery after failed notification delivery. Confirm that technical restart details remain in the journal. Keep credentials and raw application logs out of public reports.

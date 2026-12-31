@@ -14,7 +14,7 @@ from contextlib import redirect_stdout
 from unittest.mock import patch
 
 from test_duo import Duo
-from test_install import Sandbox
+from test_install import LIVE_TESTS, Sandbox, archive_member
 import guardian as g
 import install as app
 import release
@@ -137,19 +137,35 @@ class Confirmation(Sandbox):
 class Alerts(Duo):
     def test_failed_alert_is_repeated_until_delivered(self):
         settings = dict(TG_API_TOKEN="1:fixture", TG_CHAT_ID="7 8")
-        with redirect_stdout(io.StringIO()):
-            with patch.object(g, "deliver", side_effect=[True, False]):
-                g.notify(settings, "WARN test")
-            self.assertEqual([row[1] for row in g.undelivered()], ["8"])
-            self.assertNotIn("fixture", g.outbox().read_text())
-            with patch.object(g, "deliver", return_value=False):
-                g.retry_alerts(settings)
-            self.assertEqual(len(g.undelivered()), 1)
-            with patch.object(g, "deliver", return_value=True) as send:
-                g.retry_alerts(settings)
-                g.retry_alerts(settings)
-        send.assert_called_once()
-        self.assertEqual(g.undelivered(), [])
+        self.mock(self.w, "step", return_value=["WARN PROCESS_STOPPED"])
+        send = self.mock(g, "deliver", side_effect=[(True, 0), (False, 30), (False, 0), (True, 0)])
+        failed = set()
+
+        def run(notices, when):
+            notices._dispatch = notices._send
+            with patch.object(g.time, "monotonic", return_value=when), redirect_stdout(io.StringIO()):
+                g.watch_cycle([self.w], failed, notices)
+            self.assertFalse(notices.fault)
+
+        notices = g.Notices(settings)
+        run(notices, 0)
+        run(notices, 1)  # persist delivery and rate-limit receipts
+        self.assertEqual([x.args[1] for x in send.call_args_list], ["7", "8"])
+        self.assertNotIn("fixture", notices.path.read_text())
+        self.assertEqual(notices.path.stat().st_mode & 0o777, 0o600)
+        notices = g.Notices(settings)
+        run(notices, 30)
+        self.assertEqual(send.call_count, 2)
+        run(notices, 31)
+        run(notices, 32)
+        run(notices, 41)
+        self.assertEqual(send.call_count, 3)
+        run(notices, 42)
+        run(notices, 43)
+        run(g.Notices(settings), 400)
+        self.assertEqual([x.args[1] for x in send.call_args_list], ["7", "8", "8", "8"])
+        self.assertTrue(all(not box for box in notices.engine.data["boxes"].values()))
+        self.assertFalse(notices.engine.data["wait"])
 
 
 class Recovery(Duo):
@@ -169,7 +185,7 @@ class Recovery(Duo):
         self.assertIn("RESTART", self.m.step()[0])
         self.m.start.assert_called_once()
 
-    def test_core_never_restarts_after_tmux_loss(self):
+    def test_core_with_no_profile_never_restarts_after_tmux_loss(self):
         self.settings.write_text("MT_ROLE=core\nMT_CORE_DIR=/x\nMT_CORE_ARGS=--no-update\n")
         core = g.Guardian("core")
         self.mock(core, "start")
@@ -269,7 +285,7 @@ class Options(Duo):
         def fixture(url, dest):
             with tarfile.open(dest, "w:xz") as tar:
                 for name in ("MTCore", "BotClient/BotClient"):
-                    tar.add("/bin/true", arcname=name)
+                    archive_member(tar, name)
 
         self.mock(release, "download", side_effect=fixture)
         with redirect_stdout(io.StringIO()):
@@ -302,8 +318,10 @@ class Options(Duo):
         apt.assert_called_once_with("update")
 
 
-@unittest.skipUnless(sys.platform == "linux" and shutil.which("cc"), "requires Linux and cc")
+@unittest.skipUnless(LIVE_TESTS and shutil.which("cc"), "requires MT_ISOLATED_LINUX_TESTS=1 on isolated Linux with cc")
 class ProcessRestart(Duo):
+    process_test = True
+
     def launch(self, drop_mode=0):
         if g.processes():
             self.skipTest("Use an isolated machine without MTCore or BotClient processes")

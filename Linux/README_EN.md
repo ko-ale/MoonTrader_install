@@ -1,27 +1,36 @@
-# MoonTrader for Linux
+# MoonTrader on Ubuntu 24.04
 
-[Русский](README.md) · [Test guide](tests/REVIEW.md)
+[Русский](README.md) · [Checks](tests/REVIEW.md)
 
-Use a fresh, dedicated Ubuntu 20.04, 22.04, 24.04 or Debian 12 VPS with systemd, wget and an AMD64 or ARM64 CPU. Configure SSH, the host firewall and cloud rules separately before installation. Check the UDP port your core needs, usually 4242. Test without trading credentials first. Review the script before running the current master branch as root.
+## Termius
+
+From the repository root in a clean checkout of a published commit, replace the sample hostnames with the exact names of the existing installations you intend to maintain. Keep the two generated snippets private.
 
 ```bash
-sudo su
-wget -O - https://raw.githubusercontent.com/ko-ale/MoonTrader_install/master/Linux/install.sh | bash <(cat) </dev/tty
+rev=$(git rev-parse HEAD)
+python3 -IB Linux/termius.py "$rev" core test-core-a test-core-b > /tmp/MT-Core.txt
+python3 -IB Linux/termius.py "$rev" duo test-duo > /tmp/MT-Duo.txt
 ```
 
-Confirm the installation user printed by the script. It uses SUDO_USER or the direct root login. Press Enter to accept English, Automatic and MTCore. In Custom, 1 and 2 select the archive source, 3 toggles chrony, 5 toggles Fail2Ban and 6 toggles Guardian. Firewall setup is external. Enter a server name and optionally a separate notification token and space-separated chat IDs. Configure BotClient itself on its first interactive start.
+Save each file as a separate Termius snippet. Use one direct root SSH connection at a time outside tmux. Choose the correct snippet for that server. Hostnames restrict maintenance of existing installations. The digest checks cover the installer from this fork. MoonTrader application downloads are separate.
 
-Bash uses wget and tar for the distribution. Only use trusted archives. The displayed archive checksum is informational. Guardian and its health observer are pinned by SHA-256 inside the installer. Both the launcher and monitoring use Python 3.8+ and tmux. The installer may create a 2 GiB swap file and configure chrony and UTC when selected. Existing installations are left in place. No automatic reboot.
+## Existing installations
 
-| Mode | First start | Supervised recovery |
-|---|---|---|
-| 1. MTCore | `MoonTrader` | `--no-update`, requires a default or explicit profile |
-| 2. Watchdog | `MoonTrader` | `--watchdog-mode --no-update`, no default profile required |
-| 3. Telegram Bot Monitor | `MoonTrader` | BotClient/BotClient without MTCore arguments |
-| 4. Both | `MoonTrader watchdog` then `MoonTrader monitor` | Independent sessions and restart budgets |
+Check backups and detach any application consoles with Ctrl+B, then D. Leave processes running. Stop on any unexpected version, role, hostname or PID. Keep the installation metadata intact.
 
-The first start is manual. For a fresh installation of mode 1, use `MoonTrader --no-update` to skip updates during a manual launch. Guardian uses MT_CORE_ARGS from `~/MTGuardian/MTGuardian.settings` for restarts. Watchdog and BotClient can recover from exits without a crash marker. A trading core requires a confirmed crash or reboot. Existing screen sessions are not adopted.
+- **Q** or Enter exits after inspection.
+- **U** backs up and updates Guardian and the first boot helper, restarts the Guardian service and checks application identities. Existing APT and needrestart settings stay in place. The update includes rollback on failure. Avoid the older master branch updater.
+- **A** finishes Duo profiles in existing managed sessions. The Duo update runs this separate step after a successful upgrade. If profile setup stops, check the prompts before retrying.
 
-Detach with Ctrl+B then D. Use `MoonTrader --status`, `MoonTrader --attach` and `MoonTrader --stop`. In mode 4 specify a target, e.g. `MoonTrader monitor --stop`. Ctrl+C can trigger recovery. Use --stop for a deliberate shutdown. Previously managed processes can resume after reboot. After three automatic launches in ten minutes Guardian blocks further restarts. Check `journalctl -u mtguardian` if startup is unconfirmed or blocked. A hung but running process is not forcibly restarted.
+## Fresh installation
 
-For maintenance, download and inspect the same install.sh. Run `bash install.sh --repair-fail2ban` to repair the known malformed jail and verify the live SSH action port. Run `bash install.sh --update-guardian` only on compatible installations of this fork with separate tmux units. It preserves profiles, application files, settings and mode. It does not migrate upstream installations.
+Type **INSTALL** only on a clean test VPS with SSH access and a recovery console. The installer configures Fail2Ban, time sync and swap where needed. It disables periodic APT updates and masks both daily APT timers. It defers needrestart actions for mtguardian.service, moontrader-session.service and both Duo session services. Schedule security updates and restarts manually. The manual update policy can persist if a later installation step fails.
+
+Prepare a Guardian notification token and chat IDs. Check firewall rules separately. Reconnect after the reboot.
+
+- **Core** sets the hostname, Guardian and MTCore profile to the same name and launches with `--no-update`. Check `MoonTrader --status` and finish the application setup with `MoonTrader --attach`.
+- **Duo** runs Watchdog and BotClient. Watchdog needs no license. Supply a separate BotClient token and a positive private Chat ID only at the local prompts. Setup data can remain in the private file `MTGuardian/.duo-setup` until profile verification. Keep secrets out of snippets and reports.
+
+Look for `[OK] watchdog` with a current heartbeat and `[OK] monitor` with `profile=present`. Send `/help` in the private chat with BotClient and confirm the expected cores are connected. A managed PID alone cannot establish readiness.
+
+On a listed pilot, repeat the check after three minutes and exit with Q. Verify application PIDs, heartbeat progress and notification state. Regenerate the snippet after a hostname change. Guardian stores notification state across service restarts. Inspect technical retries in `journalctl -u mtguardian --utc`. Simulate failures only in an isolated test environment.

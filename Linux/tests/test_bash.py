@@ -1,44 +1,49 @@
 """Exercise the actual Bash entry point without changing the host or using a network."""
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import guardian as g
-
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "install.sh"
+sys.path.insert(0, str(ROOT))
+if sys.platform == "linux":
+    import guardian as g
+else:
+    with patch.object(Path, "read_text", return_value="offline-test-boot"):
+        import guardian as g
 
 
 class Bash(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        self.root = Path(tmp.name).resolve()
 
     def shell(self, body, data="", ok=True):
         proc = subprocess.run(
             ["bash", "-c", 'source "$1"\nset -o pipefail\nclear(){ :; }\n' + body, "_", SCRIPT],
             cwd=self.root, input=data, capture_output=True, text=True, timeout=10,
+            env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"},
         )
         self.assertEqual(proc.returncode == 0, ok, (proc.stdout, proc.stderr))
         return proc.stdout
 
-    def test_select_modes_and_settings(self):
-        for key, role in zip(["", "2", "3", "4"], ["core", "watchdog", "monitor", "duo"]):
-            s = self.shell("""
+    def test_legacy_roles_and_new_settings(self):
+        for role in ["core", "watchdog", "monitor", "duo"]:
+            s = self.shell("MT_MODE=" + role + """
                 setup_automatic
-                select_mode >/dev/null
                 [[ $SETUP_MT_GUARDIAN == 1 && $SETUP_FAIL2BAN == 1 ]] || exit 1
                 DEFAULT_USER_DIRECTORY=$PWD
-                G_SERVER_NAME="Alex's test"
+                G_SERVER_NAME="Owner's test"
                 write_settings
-            """, key+"\n")
+            """)
             config = g.parse_settings(s)
             self.assertEqual(config["MT_ROLE"], role)
-            self.assertEqual(config["MT_CORE_SERVER_NAME"], "Alex's test")
+            self.assertEqual(config["MT_CORE_SERVER_NAME"], "Owner's test")
             self.assertEqual(config["MT_CORE_ARGS"], {
                 "core": "--no-update ", "watchdog": "--watchdog-mode --no-update ",
                 "duo": "--watchdog-mode --no-update ", "monitor": "",
@@ -47,15 +52,12 @@ class Bash(unittest.TestCase):
                 self.assertEqual(g.arguments(config, "monitor"), [])
                 self.assertEqual(g.binary(config, "monitor"), self.root/"moontrader/BotClient/BotClient")
 
-    def test_custom_choices(self):
-        self.assertEqual(self.shell("""
-            select_language >/dev/null
-            setup_install >/dev/null
-            setup_custom >/dev/null
-            select_mode >/dev/null
-            echo "$SCRIPT_LANG/$INSTALL_OPTION/$SETUP_TIME/$SETUP_FAIL2BAN/$SETUP_MT_GUARDIAN/$MT_MODE"
-        """, "1\n2\n356\n3\n").strip(), "en/2/0/0/0/monitor")
-        self.shell("select_mode", "", ok=False)
+    def test_explicit_mode_required(self):
+        for flags in ("", "--automatic", "--repair-fail2ban", "--update-guardian", "--core-setup --duo-setup"):
+            self.shell("main " + flags, ok=False)
+        help_text = self.shell("main --help")
+        self.assertIn("--duo-setup", help_text)
+        self.assertIn("--core-setup", help_text)
 
     def test_no_host_setup(self):
         src = SCRIPT.read_text()
@@ -69,28 +71,38 @@ class Bash(unittest.TestCase):
             result = self.shell("""
                 MT_WORK=$PWD
                 wget(){ echo "${!#}" > called; touch MoonTrader.tar.xz; }
-                fetch_archive "$(get_mt_link """+arch+""" official)" >/dev/null
+                fetch_archive "$(get_mt_link """+arch+""")" >/dev/null
                 cat called
             """)
             self.assertEqual(result.strip(), f"https://cdn3.moontrader.com/beta/linux-{name}/MoonTrader-linux-{name}.tar.xz")
         self.shell('wget(){ return 8; }; MT_WORK=$PWD; fetch_archive https://test.invalid/', ok=False)
 
-    def test_retry_after_403_and_existing_data(self):
-        check = """
+    def test_existing_data_and_failed_process_check(self):
+        # Rebase the Linux system paths onto the test fixture, away from live
+        # home directories and possible network automounts.
+        fresh = SCRIPT.read_text().split("fresh_host() {", 1)[1].split("\n}", 1)[0]
+        fresh = fresh.replace("/root/", '"$PWD/root"/').replace("/home/", '"$PWD/home"/')
+        fresh = fresh.replace("/usr/bin/MoonTrader", '"$PWD/local-launcher"')
+        check = "fresh_host() {" + fresh + "\n}\n" + """
             MT_SYSTEMD=$PWD/unit MT_COMMAND=$PWD/cmd MT_LIB=$PWD/lib MT_ETC=$PWD/etc
             DEFAULT_USER=$(id -un)
             DEFAULT_USER_DIRECTORY=$PWD
             pgrep(){ return 1; }
             fresh_host
         """
+        # A fresh host has neither a running app nor existing data.
+        self.shell(check)
+        self.shell(check.replace("pgrep(){ return 1; }", "pgrep(){ return 2; }"), ok=False)
+        self.shell(check.replace("pgrep(){ return 1; }", "pgrep(){ return 0; }"), ok=False)
         d = self.root/"MTGuardian"
         d.mkdir(mode=0o700)
         (d/".guardian.lock").touch(mode=0o600)
-        self.shell(check)
+        self.shell(check, ok=False)
         (d/"MTGuardian.settings").write_text("unchanged")
         self.shell(check, ok=False)
         self.assertEqual((d/"MTGuardian.settings").read_text(), "unchanged")
 
+    @unittest.skipUnless(sys.platform == "linux", "Requires GNU tar")
     def test_extract_needs_both_programs_and_correct_arch(self):
         src = self.root/"source"
         src.mkdir()
@@ -176,6 +188,7 @@ class Bash(unittest.TestCase):
                 self.assertEqual(bot.step(), ["INFO stopped by operator"])
                 self.assertEqual(launch.call_count,3)
 
+    @unittest.skipUnless(sys.platform == "linux", "Requires GNU mv")
     def test_operator_settings_and_no_overwrite(self):
         install = """
             MT_WORK=$PWD/tmp
@@ -196,30 +209,19 @@ class Bash(unittest.TestCase):
         self.shell(install.replace("MT_MODE=duo","MT_MODE=core"),ok=False)
         self.assertIn("MT_ROLE=duo",settings.read_text())
 
-    def test_guardian_update_keeps_role_and_restores_on_error(self):
+    def test_legacy_update_cannot_overwrite_controller(self):
+        # The dedicated maintenance command owns live updates and rollback.
         script = """
             MT_WORK=$PWD/tmp MT_LIB=$PWD/lib MT_ETC=$PWD/etc MT_SYSTEMD=$PWD/units
             MT_COMMAND=$PWD/launcher
             systemctl(){ echo "$*" >> calls; }
-            update_guardian
-        """
-        self.shell("""
-            mkdir tmp lib etc units
+            mkdir lib
             echo old >lib/guardian.py
-            echo old >lib/mt_health.py
-            echo next >tmp/guardian.py
-            echo next >tmp/mt_health.py
-            echo '{"role":"duo"}' >etc/install.json
-            MT_LIB=$PWD/lib
-            guardian_unit >units/mtguardian.service
-            cp /bin/false launcher
-        """)
-        self.shell(script,ok=False)
-        self.assertEqual((self.root/"lib/guardian.py").read_text().strip(),"old")
-        self.shell("cp /bin/true launcher\n"+script)
-        self.assertEqual((self.root/"lib/guardian.py").read_text().strip(),"next")
-        self.assertNotIn("moontrader-session",(self.root/"calls").read_text())
-        self.assertIn("duo",(self.root/"etc/install.json").read_text())
+            main --update-guardian
+        """
+        self.shell(script, ok=False)
+        self.assertEqual((self.root/"lib/guardian.py").read_text().strip(), "old")
+        self.assertFalse((self.root/"calls").exists())
 
     def test_auto_and_manual_flags(self):
         settings = self.root/"settings"
@@ -247,3 +249,7 @@ class Bash(unittest.TestCase):
                 if role=="core":
                     prof.unlink()
 
+
+
+if __name__ == "__main__":
+    unittest.main()

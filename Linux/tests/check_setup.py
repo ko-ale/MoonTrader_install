@@ -12,6 +12,7 @@ SOURCE = Path(__file__).resolve().parents[1] / "install.sh"
 SCRIPT = SOURCE.read_text()
 ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}
 DRIVER = ["/bin/bash", "--noprofile", "--norc"]
+WATCHDOG_INPUT = "/usr/bin/python3 -IB ./firstboot.py --watchdog-input"
 
 
 def run(cmd, stdin="", cwd=None):
@@ -145,8 +146,62 @@ for bad in is-active is-enabled status maxretry findtime bantime actions action;
 done
 """)
 
+    def test_watchdog_input(self):
+        source = definitions("watchdog_input")
+        self.assertEqual(source.count(WATCHDOG_INPUT), 1)
+        body = source.replace(WATCHDOG_INPUT, "watchdog_mock") + r"""
+watchdog_mock(){
+    [[ -z ${MT_WATCHDOG_TOKEN+x} ]] || return 21
+    printf '%s\n' "$answer"
+    return "$status"
+}
+IFS= read -r status && IFS= read -r answer || exit 20
+export MT_WATCHDOG_TOKEN=old
+watchdog_input || { [[ -z ${MT_WATCHDOG_TOKEN+x} ]] && exit 17; exit 22; }
+if env | grep -q '^MT_WATCHDOG_TOKEN='; then exit 18; fi
+[[ $MT_WATCHDOG_TOKEN == "$answer" ]]
+"""
+        valid = "09aBcYzX" * 8
+        for status, secret, expected in [(0, valid, 0), (0, "af09"*16, 0), (1, valid, 17), (130, "", 17)] + [
+                (0, invalid, 17) for invalid in ("", "f"*63, "0"*65, " "*64, "f"*63+"ñ", valid+"\r",
+                                                "f"*63+"!", "f"*63+"_", "f"*63+"-", "f"*63+" ")]:
+            result = run(body, f"{status}\n{secret}\n")
+            self.assertEqual(result.returncode, expected)
+            self.assertEqual(result.stdout + result.stderr, "")
+
+    def test_watchdog_stage(self):
+        body = re.search(r'^        builtin printf [^\n]*"\$MT_WATCHDOG_TOKEN" [^\n]*\n'
+                         r'        [^\n]*\n        [^\n]*\n            log error [^\n]*$',
+                         SCRIPT, re.M)[0]
+        self.assertIn(".watchdog-setup", body)
+        body = r"""
+set -o pipefail
+DEFAULT_USER_DIRECTORY=$PWD
+DEFAULT_USER=fixture
+log(){ exit 19; }
+runuser(){
+    [[ $1 == -u && $2 == fixture && $3 == -- && $4 == /bin/bash && $5 == -c &&
+       $8 == "$PWD/MTGuardian/.watchdog-setup" && "$*" != *"$MT_WATCHDOG_TOKEN"* ]] || return 23
+    shift 3
+    "$@"
+}
+IFS= read -r MT_WATCHDOG_TOKEN || exit 18
+""" + body
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td)/"MTGuardian"/".watchdog-setup"
+            path.parent.mkdir()
+            sample = "Yz09" * 16 + "\n"
+            result = run(body, sample, td)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn(sample.strip(), result.stdout + result.stderr)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(path.read_bytes(), sample.encode())
+            self.assertEqual(run(body, "B"*64+"\n", td).returncode, 19)
+            self.assertEqual(path.read_bytes(), sample.encode())
+
     def test_install_order(self):
-        body = definitions("setup_automatic clean_guardian_name guardian_options get_mt_link main")
+        body = definitions("setup_automatic clean_guardian_name guardian_options watchdog_input get_mt_link main")
+        body = body.replace(WATCHDOG_INPUT, "watchdog_mock")
         body = body.replace("/usr/bin/python3 -IB ./policy.py", "updatepolicy")
         body = body.replace("/usr/bin/python3 -I -c", "versioncheck")
         body = body[:body.index("    exec 9>")] + body[body.index("    get_user ||"):]
@@ -163,9 +218,16 @@ hostname(){ echo foo; }
 fresh_host(){ echo FRESH; }
 ssh_port(){ echo 22; }
 stage_controller(){ :; }
+exec 3>&1
+watchdog_mock(){
+    echo WATCHDOG_INPUT >&3
+    IFS= read -r secret || return 2
+    printf '%s\n' "$secret"
+    [[ $err != watchdog ]]
+}
 updatepolicy(){
     [[ $TELEGRAM_BOT_TOKEN && $TELEGRAM_CHAT_ID ]] || [[ $1 == verify ]] || exit 55
-    [[ $MT_MODE == core || $MT_CONTROL_TOKEN && $MT_CONTROL_CHAT == 2001 || $1 == verify ]] || exit 56
+    [[ $MT_MODE == core || $MT_WATCHDOG_TOKEN && $MT_CONTROL_TOKEN && $MT_CONTROL_CHAT == 2001 || $1 == verify ]] || exit 56
     echo POLICY "$1"
     if [[ $1 == verify ]]; then ((v+=1)); fi
     [[ $err != "$1$v" ]]
@@ -182,24 +244,40 @@ setup_time(){ :; }
 setup_jail(){ echo JAIL; }
 set_core_hostname(){ echo HOST; }
 install_mt(){ echo MT "$MT_MODE"; }
-runuser(){ read -r token && read -r chat && [[ $token == "$MT_CONTROL_TOKEN" && $chat == 2001 ]] && echo STAGE; }
-install_controller(){ [[ -z "$MT_CONTROL_TOKEN" && -z "$TELEGRAM_BOT_TOKEN" ]] && echo CONTROLLER; }
+runuser(){
+    IFS= read -r token || return 1
+    case "$8" in
+        */.watchdog-setup) [[ $token == "$MT_WATCHDOG_TOKEN" ]] && echo WATCHDOG ;;
+        */.duo-setup) read -r chat && [[ $token == "$MT_CONTROL_TOKEN" && $chat == 2001 ]] && echo STAGE ;;
+        *) return 1 ;;
+    esac
+}
+install_controller(){ [[ -z "$MT_WATCHDOG_TOKEN" && -z "$MT_CONTROL_TOKEN" && -z "$TELEGRAM_BOT_TOKEN" ]] && echo CONTROLLER; }
 prepare_firstboot(){ echo SETUP; }
 reboot_after_install(){ echo REBOOT; }
 v=0
 """
         for mode in ("core", "duo"):
             creds, control = "123456:" + "x" * 24, "654321:" + "y" * 24
+            watchdog = "A09z" * 16
             inp = "test-server\n" + creds + "\n-2044\n"
             if mode == "duo":
-                inp += control + "\n-2044\n2001\n"
-            for failure in ("prepare0", "verify1", "verify2", "none"):
+                inp += watchdog + "\n" + control + "\n-2044\n2001\n"
+            failures = ["prepare0", "verify1", "verify2", "none"]
+            if mode == "duo":
+                failures.append("watchdog")
+            for failure in failures:
                 result = run(body + "\nerr=" + failure + "\nmain --" + mode + "-setup", inp)
                 self.assertEqual(result.returncode, 0 if failure == "none" else 91, result.stderr)
-                for secret in (creds, control):
+                for secret in (creds, control, watchdog):
                     self.assertNotIn(secret, result.stdout + result.stderr)
                 trace = result.stdout.splitlines()
-                self.assertEqual(trace[:2], ["FRESH", "POLICY prepare"])
+                self.assertEqual(trace.count("WATCHDOG_INPUT"), int(mode == "duo"))
+                prefix = ["FRESH", "WATCHDOG_INPUT"] if mode == "duo" else ["FRESH"]
+                if failure == "watchdog":
+                    self.assertEqual(trace, prefix + ["ERR Watchdog setup cancelled."])
+                    continue
+                self.assertEqual(trace[:len(prefix)+1], prefix + ["POLICY prepare"])
                 if failure != "none":
                     self.assertNotIn("REBOOT", trace)
                     if failure != "verify2":
@@ -210,6 +288,7 @@ v=0
                     self.assertEqual(trace[-4:], ["CONTROLLER", "SETUP", "POLICY verify", "REBOOT"])
                     self.assertEqual(trace.count("POLICY verify"), 2)
                     self.assertIn("PACKAGE needrestart", trace)
+                    self.assertEqual("WATCHDOG" in trace, mode == "duo")
                     self.assertEqual("STAGE" in trace, mode == "duo")
                     self.assertEqual("HOST" in trace, mode == "core")
 

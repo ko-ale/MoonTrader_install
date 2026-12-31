@@ -126,9 +126,29 @@ class Migration(unittest.TestCase):
         self.assertEqual(self.called, [])
         self.assertEqual(self.name.read_bytes(), self.before)
 
+    def test_prepare_is_duo_only_and_propagates_error(self):
+        with patch.object(m, "finish", return_value=2) as helper:
+            self.assertEqual(m.main("duo", "prepare"), 2)
+            with self.assertRaises(m.Blocked):
+                m.main("core", "prepare")
+            helper.assert_called_once()
+            self.assertEqual(helper.call_args.args[-1], "prepare")
+        self.assertEqual(self.called, [])
+        self.assertEqual(self.name.read_bytes(), self.before)
+
+    def test_pilot_shared_pair(self):
+        self.assertEqual(self.known["core"] & self.known["duo"], {m.PILOT_05})
+        with patch.object(m, "KNOWN", self.known), patch.object(m, "digest", side_effect=lambda d: d):
+            for mode in ("core", "duo"):
+                for guard, helper in self.known[mode]:
+                    m.compatible(mode, {"guardian.py":guard, "firstboot.py":helper}, {})
+                for helper in (None, m.CORE_BOOT, "custom"):
+                    with self.assertRaises(m.Blocked):
+                        m.compatible(mode, {"guardian.py":m.PILOT_05[0], "firstboot.py":helper}, {})
+
     def test_untrusted_version_pair(self):
         for mode, other in [("core", "duo"), ("duo", "core")]:
-            for guard, helper in self.known[mode]:
+            for guard, helper in self.known[mode] - {m.PILOT_05}:
                 pair = {"guardian.py": guard, "firstboot.py": helper}
                 with patch.object(m, "KNOWN", self.known), patch.object(m, "digest", side_effect=lambda d: d), self.assertRaises(m.Blocked):
                     m.compatible(other, pair, {})

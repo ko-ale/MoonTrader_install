@@ -41,10 +41,15 @@ TEMPLATE = {
 CORE_OLD = "974061257d22c7cb75a4e6fe0d3cac376bfc996928b9896fa518258cb90e2f72"
 CORE_BOOT = "28b77bddb0ef614e485d9fbee82d1a7c2ed9391ad3369dce48703247bcd3d11d"
 DUO_V1 = "3f4525c047fad959cf7e553bc0a641ce93f08f52f0bc4bba51a4658885cdf8c0"
+# Pilot 4ce762c shipped the same two files for both roles. layout() still
+# authenticates role-specific unit templates and install metadata.
+PILOT_05 = ("1f6acf228bc03749d8d8b5bb2e4e25855cf6e9d906201842918df69077e2523b",
+            "15a757356c853b1437e3695d324dc9adbf964053d132481c33ab6883689410b9")
 KNOWN = {
-    "core": {(CORE_OLD, None), (CORE_OLD, CORE_BOOT),
+    "core": {PILOT_05, (CORE_OLD, None), (CORE_OLD, CORE_BOOT),
              ("6f62b3e931c263681ae81c12f6145b94b91cd20cdecbfb47298a1e2cbac025c5", CORE_BOOT)},
     "duo": {
+        PILOT_05,
         (DUO_V1, "c7102c3036457f9ef33860e9834392ee6f2eb6dd3198ffd4aa4e51135cfac318"),
         ("911720d69e1bff19148a6d4ac7fd4b3215eb273ccfb91f0683904e14fe8edaf9",
          "e5f07361fc629b05ef80a031fa693ebe1acf007c7c730d1258e57e5a27e0be20"),
@@ -249,7 +254,8 @@ def sync(path):
         os.close(fd)
 
 
-def finish(owner, new):
+def finish(owner, new, action="finish"):
+    check(action in ("prepare", "finish"), "Invalid profile operation")
     check(sys.stdin.isatty() and sys.stdout.isatty(), "Direct SSH terminal required")
     # Use the installed helper when possible so that the observer can identify
     # the interactive wizard by its exact command line. Older builds need a
@@ -265,7 +271,7 @@ def finish(owner, new):
         env = dict(PATH="/usr/sbin:/usr/bin:/sbin:/bin", HOME=owner.pw_dir, LANG="C.UTF-8",
                    LC_ALL="C.UTF-8", USER=owner.pw_name, LOGNAME=owner.pw_name,
                    TERM=os.environ.get("TERM", "xterm-256color"))
-        args = ["/usr/bin/python3", "-IB", "-u", str(work / "firstboot.py"), "--finish"]
+        args = ["/usr/bin/python3", "-IB", "-u", str(work / "firstboot.py"), "--" + action]
         if owner.pw_uid:
             args = ["/usr/sbin/runuser", "-u", owner.pw_name, "--", *args]
         return subprocess.run(args, cwd="/", env=env).returncode
@@ -399,7 +405,7 @@ def observer(data, owner, mode, identity):
 
 def main(mode, action):
     check(mode in KNOWN and (action in ("check", "upgrade") or
-                             (mode == "duo" and action == "finish")), "Invalid operation")
+                             (mode == "duo" and action in ("prepare", "finish"))), "Invalid operation")
     check(os.geteuid() == 0, "Root required")
     os.umask(0o077)
     new = {name: (BASE / name).read_bytes() for name in CODE}
@@ -411,8 +417,8 @@ def main(mode, action):
         owner = layout(mode)
         old = {name: installed(name) for name in CODE}
         compatible(mode, old, new)
-        if action == "finish":
-            return finish(owner, new)
+        if action in ("prepare", "finish"):
+            return finish(owner, new, action)
         data = Path(owner.pw_dir) / "MTGuardian"
         locks.enter_context(locked(data, owner.pw_uid, directory=True))
         locks.enter_context(locked(data / ".guardian.lock", owner.pw_uid))
@@ -435,7 +441,7 @@ def main(mode, action):
 if __name__ == "__main__":
     sys.path.insert(0, str(BASE))
     try:
-        check(len(sys.argv) == 3, "Specify core|duo and check|upgrade|finish")
+        check(len(sys.argv) == 3, "Specify core|duo and check|prepare|upgrade|finish")
         sys.exit(main(*sys.argv[1:]))
     except Exception as error:
         sys.exit("[SEND] " + (str(error) if isinstance(error, Blocked) else type(error).__name__))

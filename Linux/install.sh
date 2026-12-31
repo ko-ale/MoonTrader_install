@@ -159,6 +159,16 @@ guardian_options() {
     done
 }
 
+watchdog_input() {
+    local LC_ALL=C
+    unset MT_WATCHDOG_TOKEN
+    if ! MT_WATCHDOG_TOKEN=$(/usr/bin/python3 -IB ./firstboot.py --watchdog-input) ||
+       [[ ! $MT_WATCHDOG_TOKEN =~ ^[A-Za-z0-9]{64}$ ]]; then
+        unset MT_WATCHDOG_TOKEN
+        return 1
+    fi
+}
+
 ssh_port() {
     local port ports
     if [[ -n ${SSH_CONNECTION:-} ]]; then
@@ -848,6 +858,7 @@ main() {
     fi
     guardian_options || log error "Invalid Guardian configuration"
     if ((MT_AUTO_DUO)); then
+        watchdog_input || log error "Watchdog setup cancelled."
         unset MT_CONTROL_TOKEN MT_CONTROL_CHAT
         while true; do
             IFS= read -rs -p "BotClient control token (hidden) > " MT_CONTROL_TOKEN || exit 1
@@ -915,6 +926,11 @@ main() {
     install_mt || log error "Cannot install MoonTrader"
     unset TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID
     if ((MT_AUTO_DUO)); then
+        builtin printf '%s\n' "$MT_WATCHDOG_TOKEN" |
+            runuser -u "$DEFAULT_USER" -- /bin/bash -c \
+            'umask 077; set -C; cat > "$1"' _ "$DEFAULT_USER_DIRECTORY/MTGuardian/.watchdog-setup" ||
+            log error "Cannot stage Watchdog input. No reboot."
+        unset MT_WATCHDOG_TOKEN
         builtin printf '%s\n' "$MT_CONTROL_TOKEN" "$MT_CONTROL_CHAT" |
             runuser -u "$DEFAULT_USER" -- /bin/bash -c \
             'umask 077; set -C; cat > "$1"' _ "$DEFAULT_USER_DIRECTORY/MTGuardian/.duo-setup" ||

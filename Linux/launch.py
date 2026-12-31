@@ -10,7 +10,7 @@ import sys
 import tempfile
 import urllib.request
 
-MANIFEST = "afbad6fbe42d903e2dc91d0954597aa8a65c7cb44d2e8b13bcee5f4db469e4ac"
+MANIFEST = "05f59a9fa723b7f1ff61346abeab112520615cb9561eca9ea4e696ef6213dc76"
 FILES = ("firstboot.py", "guardian.py", "install.sh", "maintenance.py", "mt_health.py", "policy.py")
 META = Path("/etc/moontrader/install.json")
 RAW = "https://raw.githubusercontent.com/ko-ale/MoonTrader_install"
@@ -85,15 +85,21 @@ def operate(mode, host, installed, invoke):
     if not ok and mode != "duo":
         return 1
     if ok:
-        print("U updates Guardian and the first-boot helper. Guardian may restart briefly.")
+        print("Update existing installation [U]")
+        print("  Update Guardian and first-boot helper. Guardian may restart briefly.")
     if mode == "duo":
-        print("A finishes profiles only. U also runs A after a successful update.")
-        print("Use the BotClient control token and your positive personal chat ID.")
-    choices = (["U"] if ok else []) + (["A"] if mode == "duo" else [])
-    answer = input(" / ".join(choices + ["Q exit [Q] > "])).strip().upper()
+        print("Configure Profiles [P]")
+        print("  Configure Watchdog and BotClient without updating Guardian.")
+        if ok:
+            print("  Updating also runs profile setup. Both paths ask for required inputs first.")
+    print("Exit [Q]")
+    choices = (["U"] if ok else []) + (["P"] if mode == "duo" else [])
+    answer = input("Choose a letter, Enter exits > ").strip().upper()
     if answer in ("", "Q"):
         return 0
     require(answer in choices, "Invalid choice")
+    if mode == "duo" and maintenance("prepare") != 0:
+        return 1
     if answer == "U" and maintenance("upgrade") != 0:
         return 1
     if mode == "duo":

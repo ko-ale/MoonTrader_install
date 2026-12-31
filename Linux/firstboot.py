@@ -9,6 +9,7 @@ import warnings
 import os
 import pwd
 import re
+import secrets
 import subprocess
 import sys
 import time
@@ -130,6 +131,8 @@ PROFILE = g.HOME / ".config/bot-client/data/default.profile"
 TOKEN = "NEEDS_BOT_TOKEN"
 CHAT = "NEEDS_CHAT_ID"
 WD_NAME = "NEEDS_WATCHDOG_NAME"
+WD_TOKEN = "NEEDS_WATCHDOG_TOKEN"
+OBSCURED = "BOT_PROMPT_OBSCURED"
 CLEAR = "NO_PROMPT_SEEN"
 
 
@@ -166,6 +169,68 @@ def valid_chat(chat):
 
 def valid_secret(token, chat):
     return bool(re.fullmatch(r"[0-9]{5,20}:[A-Za-z0-9_-]{20,128}", token) and valid_chat(chat))
+
+
+def valid_watchdog(value):
+    return bool(re.fullmatch(r"[A-Za-z0-9]{64}", value))
+
+
+def display_watchdog(value):
+    """Only the calling SSH terminal sees the newly generated value."""
+    import termios
+    import tty
+    fd = sys.stdin.fileno()
+    before = termios.tcgetattr(fd)
+    try:
+        tty.setcbreak(fd)
+        print("\nWATCHDOG client token (save this now)\n" + value +
+              "\nCopy the token, then press any key to continue.", file=sys.stderr, flush=True)
+        g.ensure(os.read(fd, 1), "Token acknowledgement interrupted")
+    finally:
+        termios.tcsetattr(fd, termios.TCSAFLUSH, before)
+
+
+def choose_watchdog():
+    g.ensure(sys.stdin.isatty() and sys.stderr.isatty(), "Direct SSH terminal required")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        while True:
+            print("\nWATCHDOG client token\nGenerate new [G, Enter]\nUse existing [E]",
+                  file=sys.stderr, flush=True)
+            choice = getpass.getpass("Select [G/e] > ", stream=sys.stderr).lower()
+            if choice in ("", "g"):
+                value = secrets.token_hex(32)
+                g.ensure(valid_watchdog(value), "Watchdog token generation failed")
+                display_watchdog(value)
+                return value
+            if choice == "e":
+                while True:
+                    value = getpass.getpass("Existing WATCHDOG client token (hidden) > ", stream=sys.stderr)
+                    if valid_watchdog(value):
+                        return value
+                    print("Use exactly 64 Latin letters or digits, without spaces.", file=sys.stderr)
+            print("Choose G or E.", file=sys.stderr)
+
+
+def watchdog_input_pipe():
+    # install.sh captures only this pipe. Refuse an interactive stdout or a log file.
+    g.ensure(stat.S_ISFIFO(os.fstat(sys.stdout.fileno()).st_mode), "Expected installer pipe")
+    sys.stdout.write(choose_watchdog() + "\n")
+
+
+def watchdog_credentials():
+    path = g.DATA / ".watchdog-setup"
+    if not os.path.lexists(path):
+        return None
+    attrs, data = private_read(path)
+    g.ensure(len(data) == 65 and data.endswith(b"\n"), "Check stored Watchdog input")
+    token = data[:-1].decode("ascii")
+    g.ensure(valid_watchdog(token), "Invalid stored Watchdog input")
+    return attrs, token
+
+
+def wd_record():
+    return g.DATA / ".watchdog-submission.json"
 
 
 def private_read(path):
@@ -217,10 +282,20 @@ def hidden(prompt):
 
 
 def request_input():
-    token = hidden("BotClient control token (hidden, blank to skip): ")
-    g.ensure(token, "Token skipped")
-    chat = hidden("BotClient private Chat ID (positive, hidden): ")
-    g.ensure(valid_secret(token, chat), "Invalid BotClient token or private Chat ID")
+    while True:
+        token = hidden("BotClient control token (hidden, Enter skips BotClient): ")
+        if not token:
+            return None
+        if valid_secret(token, "1"):
+            break
+        print("[BOT] Invalid control token format. Try again or press Enter to skip.")
+    while True:
+        chat = hidden("BotClient private Chat ID (positive, hidden, Enter skips BotClient): ")
+        if not chat:
+            return None
+        if valid_secret(token, chat):
+            break
+        print("[BOT] Use a positive private Chat ID or press Enter to skip.")
     with g.lock():
         g.ensure(not os.path.lexists(INPUT) and not os.path.lexists(PROFILE),
                  "Existing profile or input kept")
@@ -273,6 +348,93 @@ def inspect_one(role):
         rec = g.read_state(role).get("running")
         g.ensure(verified(a, rec), "No matching managed process")
     return a, rec
+
+
+def prepare_inputs():
+    """Collect all missing secrets before the upgrade or the first pane write."""
+    for role in g.PAIR:
+        try:
+            guard, rec = inspect_one(role)
+            with g.lock():
+                g.ensure(verified(guard, rec), "Process changed")
+                code, panel = console(guard, rec)
+        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
+            print("[CHECK]", role, "No verified console. Input skipped.")
+            continue
+        if not panel:
+            print("[CHECK]", role, "Detach the console before configuring profiles.")
+            continue
+        if role == "watchdog" and code in (WD_NAME, WD_TOKEN):
+            if os.path.lexists(wd_record()):
+                print("[CHECK] Prior Watchdog submission. No repeat.")
+                continue
+            if watchdog_credentials() is not None:
+                print("[WD] Keeping previously staged token.")
+                continue
+            token = choose_watchdog()
+            with g.lock():
+                g.ensure(verified(guard, rec) and console(guard, rec) == (code, panel)
+                         and not os.path.lexists(wd_record()), "Watchdog changed during setup")
+                with (g.DATA / ".watchdog-setup").open("x", encoding="ascii") as file:
+                    os.fchmod(file.fileno(), 0o600)
+                    file.write(token + "\n")
+                    file.flush()
+                    os.fsync(file.fileno())
+                g.ensure(watchdog_credentials()[1] == token, "Failed to stage Watchdog token")
+        if role == "monitor" and code in (TOKEN, OBSCURED) and not os.path.lexists(PROFILE):
+            if code == OBSCURED:
+                print("[BOT] Background logs displaced the prompt. No input will be sent to this pane.")
+            if credentials() is None and not receipt():
+                if request_input() is None:
+                    print("[BOT] Skipped. Use Configure Profiles when the control token is available.")
+            else:
+                print("[BOT] Keeping previously staged setup data.")
+
+
+def send_watchdog(guard, rec, panel, info):
+    """Never use an empty answer. Recheck the live prompt and pane before pasting."""
+    g.ensure(guard.role == guard.key == "watchdog" and info and valid_watchdog(info[1])
+             and re.fullmatch(r"%[0-9]+", panel), "Check Watchdog input")
+    def check_target():
+        g.ensure(verified(guard, rec) and watchdog_credentials() == info
+                 and not os.path.lexists(wd_record())
+                 and g.console_line(guard, rec, unattended=True) == (WD_TOKEN, panel),
+                 "Check Watchdog prompt or prior submission")
+    with g.lock():
+        check_target()
+    time.sleep(0.20)
+    with g.lock():
+        check_target()
+        key = "wd-" + secrets.token_hex(12)
+        try:
+            cp = subprocess.run(g.server("watchdog") + ["load-buffer", "-b", key, "-"],
+                                input=info[1].encode("ascii") + b"\r", stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, timeout=5)
+            g.ensure(cp.returncode == 0, "Watchdog input preparation failed")
+            check_target()
+            # Record the attempt first so an interruption cannot replay a secret.
+            with wd_record().open("x", encoding="ascii") as file:
+                os.fchmod(file.fileno(), 0o600)
+                file.write(json.dumps(binding(rec, panel, info)) + "\n")
+                file.flush()
+                os.fsync(file.fileno())
+            g.ensure(verified(guard, rec) and watchdog_credentials() == info
+                     and g.console_line(guard, rec, unattended=True) == (WD_TOKEN, panel),
+                     "Watchdog prompt changed before input")
+            g.tmux("paste-buffer", "-r", "-d", "-b", key, "-t", panel, key="watchdog")
+        finally:
+            g.tmux("delete-buffer", "-b", key, check=False, key="watchdog")
+
+
+def clean_watchdog(rec, panel, info):
+    if info is None and not os.path.lexists(wd_record()):
+        return
+    g.ensure(info and watchdog_credentials() == info and os.path.lexists(wd_record())
+             and json.loads(private_read(wd_record())[1]) == binding(rec, panel, info),
+             "Unconfirmed Watchdog submission. Kept setup files.")
+    (g.DATA / ".watchdog-setup").unlink()
+    wd_record().unlink()
+    print("[WD] Fresh heartbeat verified. Removed temporary setup data.")
 
 
 def token_pane(guard, rec, expected):
@@ -376,7 +538,7 @@ def cleanup(guard, rec, panel, info):
 def trial(role):
     guard, rec = inspect_one(role)
     return dict(guard=guard, rec=rec, panel=None, sent={}, stable=None, prompt_since=None,
-                last_hb_check=-10.0, info=credentials() if role == "monitor" else None)
+                last_hb_check=-10.0, info=credentials() if role == "monitor" else watchdog_credentials())
 
 
 def advance(st, interactive):
@@ -404,14 +566,20 @@ def advance(st, interactive):
         name = guard.settings["MT_CORE_SERVER_NAME"]
         g.ensure(g.submit_watchdog_name(guard, rec, name), "Watchdog name prompt changed")
         sent[code] = time.monotonic()
-        print("[WD] Profile name submitted once.")
+        print("[WD] Profile name submitted once. Waiting for the Watchdog token prompt.")
         return None
+    if code == WD_TOKEN and role == "watchdog":
+        g.ensure(info is not None, "Select Configure Profiles to supply the Watchdog token")
+        send_watchdog(guard, rec, panel, info)
+        sent[code] = time.monotonic()
+        print("[WD] Client token submitted once. Waiting for a fresh heartbeat.")
+        return None
+    if code == OBSCURED:
+        raise RuntimeError("BOT_PROMPT_OBSCURED. No secret sent. A fresh BotClient prompt is required.")
     if role == "monitor" and code in (TOKEN, CHAT):
         manual = None
         if code == TOKEN:
             g.ensure(CHAT not in sent and not os.path.lexists(PROFILE), "Existing profile kept")
-            if info is None and interactive:
-                info = st["info"] = request_input()
             g.ensure(info is not None, "BotClient requires setup input")
         if code == CHAT:
             proof = receipt()
@@ -433,7 +601,8 @@ def advance(st, interactive):
             return None
         st["last_hb_check"] = now
         age = g.heartbeat_age(rec["pid"], rec)
-        if age is None or age >= 95 or (WD_NAME in sent and age > now - sent[WD_NAME] + 1):
+        after = sent.get(WD_TOKEN, sent.get(WD_NAME))
+        if age is None or age >= 95 or (after is not None and age > now - after + 1):
             return None
         return "HB=" + str(age) + "s"
     if not bot_profile():
@@ -458,6 +627,7 @@ def finish(interactive=False, seconds=145, roles=None):
         except Exception as exc:
             errors[role] = (str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__) + " during initial check"
     end = time.monotonic() + seconds
+    progress = time.monotonic() + 15
     while time.monotonic() < end and len(ready) + len(errors) < len(chosen):
         for role, st in states.items():
             if role in errors or role in ready:
@@ -470,9 +640,14 @@ def finish(interactive=False, seconds=145, roles=None):
                     print("[OBSERVED]", role, result)
             except Exception as exc:
                 errors[role] = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
+                print("[CHECK]", role, errors[role])
             if interactive and time.monotonic() - before > 5:
                 end += time.monotonic() - before
         if len(ready) + len(errors) < len(chosen):
+            if time.monotonic() >= progress:
+                waiting = [r for r in chosen if r not in ready and r not in errors]
+                print("[WAIT]", ", ".join(waiting), "up to", max(0, int(end-time.monotonic())), "s")
+                progress = time.monotonic() + 15
             time.sleep(0.85)
     for role in chosen:
         if role in ready:
@@ -486,6 +661,10 @@ def finish(interactive=False, seconds=145, roles=None):
                 if role == "watchdog":
                     age = g.heartbeat_age(rec["pid"], rec)
                     g.ensure(age is not None and 0 <= age < 95, "Heartbeat no longer current")
+                    with g.lock():
+                        g.ensure(verified(guard, rec) and console(guard, rec) == (CLEAR, panel),
+                                 "Watchdog changed before cleanup")
+                        clean_watchdog(rec, panel, st["info"])
                     ready[role] = "HB=" + str(age) + "s"
                 else:
                     cleanup(guard, rec, panel, st["info"])
@@ -559,11 +738,16 @@ def main():
 
 if __name__ == "__main__":
     try:
-        if sys.argv[1:] in (["--duo"], ["--finish"]):
+        if sys.argv[1:] == ["--watchdog-input"]:
+            watchdog_input_pipe()
+        elif sys.argv[1:] in (["--duo"], ["--finish"], ["--prepare"]):
             os.umask(0o077)
             owner_check()
             with exclusive_wizard():
-                if sys.argv[1] == "--finish":
+                if sys.argv[1] == "--prepare":
+                    g.ensure(not os.path.lexists(PENDING), "Initial boot still pending")
+                    prepare_inputs()
+                elif sys.argv[1] == "--finish":
                     g.ensure(not os.path.lexists(PENDING), "Initial boot still pending")
                     if not finish(interactive=True):
                         sys.exit(2)

@@ -15,6 +15,7 @@ WD,BOT=g.PAIR
 TOKEN='123456:abcdefghijklmnopqrstu_TEST'
 CHAT_ID='987654321'
 NAME='Duo-Example'
+WD_VALUE='aZ9k' * 16
 NS=types.SimpleNamespace
 
 class Clock:
@@ -72,6 +73,10 @@ class Duo(unittest.TestCase):
         self.bot_busy=False
         self.badmode=False
         self.heading=True
+        self.require_wd_token=False
+        self.rotated=False
+        self.wd_race=False
+        self.wd_accepted=True
         self.changed=False
         use(f,"time",self.clock);use(g,"time",self.clock)
         use(g,"tmux",self.tmux)
@@ -88,6 +93,10 @@ class Duo(unittest.TestCase):
         self.root=home
 
     def verify_private(self):
+        self.assertNotIn(WD_VALUE,self.log.getvalue())
+        if f.wd_record().exists():
+            self.assertNotIn(WD_VALUE,f.wd_record().read_text())
+            self.assertEqual(f.wd_record().stat().st_mode & 0o777,0o600)
         self.assertNotIn(TOKEN,self.log.getvalue())
         self.assertNotIn(CHAT_ID,self.log.getvalue())
         self.assertFalse(self.buffers)
@@ -97,13 +106,16 @@ class Duo(unittest.TestCase):
             self.assertEqual(f.RECEIPT.stat().st_mode & 0o777,0o600)
 
     def buffer(self,a,**kw):
-        assert a[:5]==g.server(BOT) and a[5]=='load-buffer' and a[-1]=='-'
+        assert a[:5] in (g.server(BOT),g.server(WD)) and a[5]=='load-buffer' and a[-1]=='-'
+        assert WD_VALUE not in str(a)
         assert TOKEN not in str(a) and CHAT_ID not in str(a)
         self.buffers[a[-2]]=kw['input']
         if self.race:self.attached[BOT]=1
+        if self.wd_race and a[:5]==g.server(WD):self.attached[WD]=1
         return NS(returncode=0)
 
     def tmux(self,*args,key=None,**kw):
+        assert WD_VALUE not in str(args)
         assert TOKEN not in str(args) and CHAT_ID not in str(args)
         op=args[0]
         if op=='new-session':
@@ -112,15 +124,27 @@ class Duo(unittest.TestCase):
             self.activations.append(key)
             self.running.add(key)
         elif op=='display-message':
-            return NS(stdout=f"99 mt-{key} {self.id[key]} {self.pid[key]} {self.attached[key]} {self.copy[key]} {len(self.prompt[key])+1} 2")
+            col=len(self.prompt[key])+1 if self.prompt[key] else 0
+            return NS(stdout=f"99 mt-{key} {self.id[key]} {self.pid[key]} {self.attached[key]} {self.copy[key]} {col} 2")
         elif op=='capture-pane':
             head="Welcome WATCHDOG profile\n" if self.heading and args[args.index('-S')+1]=='0' else ""
+            if '-J' in args and key==WD and self.heading:
+                head=g._WD_TOKEN_HINT+"\n\n"
+            if '-J' in args and key==BOT and self.rotated:
+                head="Input BotToken: 2026-01-02 00:00:05.335|1767312005335|INFO|3078|4|MTLogger(1626).LogWorkerLoop|New log opened: log|\n"
             return NS(stdout=head+self.prompt[key]+'\n')
         elif op=='send-keys':
             assert key==WD and args[2]==self.id[WD]
             assert bytes.fromhex("".join(args[4:]))==(NAME+"\r").encode()
             self.answers.append('name')
-            self.prompt[WD]='running'
+            self.prompt[WD]=g._WD_TOKEN_PROMPT if self.require_wd_token else 'running'
+        elif op=='paste-buffer' and key==WD:
+            assert args[1:3]==('-r','-d') and args[-1]==self.id[WD]
+            assert self.prompt[WD]==g._WD_TOKEN_PROMPT
+            content=self.buffers.pop(args[args.index('-b')+1])
+            assert content==(WD_VALUE+'\r').encode()
+            self.answers.append('wd-token')
+            if self.wd_accepted:self.prompt[WD]='running'
         elif op=='paste-buffer':
             assert key==BOT and args[1:3]==('-r','-d') and args[-1]==self.id[BOT]
             content=self.buffers.pop(args[args.index('-b')+1])
@@ -161,8 +185,12 @@ class Duo(unittest.TestCase):
 
     def test_existing_v1(self):
         self.existing()
+        self.require_wd_token=True
+        with patch.object(f,'choose_watchdog',return_value=WD_VALUE):
+            f.prepare_inputs()
+        self.assertFalse(self.answers)
         self.assertTrue(f.finish(interactive=True))
-        self.assertEqual(self.answers,['name','token','chat'])
+        self.assertEqual(self.answers,['name','token','wd-token','chat'])
         self.assertFalse(self.activations)
 
     def test_bot_missing_watchdog_still_completed(self):
@@ -175,6 +203,7 @@ class Duo(unittest.TestCase):
 
     def test_wd_missing_bot_completed(self):
         self.existing([BOT])
+        f.prepare_inputs()
         self.assertFalse(f.finish(interactive=True))
         self.assertEqual(self.answers,['token','chat'])
         self.assertIn('[OK] monitor',self.log.getvalue())
@@ -318,5 +347,119 @@ class Duo(unittest.TestCase):
         with f.exclusive_wizard():
             with self.assertRaises(RuntimeError):
                 with f.exclusive_wizard():raise AssertionError()
+
+    def stage_wd(self):
+        p=g.DATA/'.watchdog-setup'
+        p.write_text(WD_VALUE+'\n')
+        p.chmod(0o600)
+        return p
+
+    def test_watchdog_new_install_with_name_and_token(self):
+        self.require_wd_token=True
+        token=self.stage_wd()
+        self.staged()
+        f.PENDING.write_text('eeeeeeee-0000-0000-0000-000000000002\n')
+        self.assertTrue(f.duo())
+        self.assertEqual(self.answers,['name','token','wd-token','chat'])
+        self.assertFalse(token.exists() or f.wd_record().exists())
+        self.assertTrue(f.finish(interactive=True))
+        self.assertEqual(self.answers.count('wd-token'),1)
+
+    def test_mid_setup_after_monitor_log_rotation(self):
+        self.existing()
+        self.prompt={WD:g._WD_TOKEN_PROMPT,BOT:''}
+        self.rotated=True
+        with patch.object(f,'choose_watchdog',return_value=WD_VALUE) as pick:
+            f.prepare_inputs()
+            f.prepare_inputs()
+            pick.assert_called_once()
+        self.assertFalse(self.answers)
+        self.assertFalse(f.finish(interactive=True))
+        self.assertIn('BOT_PROMPT_OBSCURED',self.log.getvalue())
+        self.assertEqual(self.answers,['wd-token'])
+        self.assertTrue(f.INPUT.exists())
+        self.assertFalse(f.wd_record().exists())
+        self.assertFalse(self.activations)
+        self.prompt[BOT]='Input BotToken:'
+        self.assertTrue(f.finish(interactive=True))
+        self.assertEqual(self.answers,['wd-token','token','chat'])
+
+    def test_watchdog_interrupted_no_replay(self):
+        self.existing([WD]);self.prompt[WD]=g._WD_TOKEN_PROMPT
+        self.wd_accepted=False
+        pending=self.stage_wd()
+        for _ in range(2):
+            self.assertFalse(f.finish(seconds=12))
+        self.assertTrue(pending.exists() and f.wd_record().exists())
+        self.assertEqual(self.answers,['wd-token'])
+
+    def test_skip_missing_bot_token_preserves_wd_setup(self):
+        self.existing()
+        self.prompt[WD]=g._WD_TOKEN_PROMPT
+        with patch.object(f,'choose_watchdog',return_value=WD_VALUE), \
+             patch.object(f,'hidden',side_effect=['bad','']):
+            f.prepare_inputs()
+        self.assertFalse(f.INPUT.exists())
+        self.assertFalse(f.finish(interactive=True))
+        self.assertEqual(self.answers,['wd-token'])
+        self.assertIn('[OK] watchdog',self.log.getvalue())
+
+    def test_prepare_retries_bad_chat_before_any_submission(self):
+        self.existing()
+        with patch.object(f,'choose_watchdog',return_value=WD_VALUE), \
+             patch.object(f,'hidden',side_effect=[TOKEN,'-123',CHAT_ID]):
+            f.prepare_inputs()
+        self.assertEqual(f.credentials()[1],[TOKEN,CHAT_ID])
+        self.assertEqual(f.watchdog_credentials()[1],WD_VALUE)
+        self.assertFalse(self.answers)
+
+    def test_watchdog_no_stdin_fallback_or_blank_answer(self):
+        self.existing([WD]);self.prompt[WD]=g._WD_TOKEN_PROMPT
+        self.assertFalse(f.finish())
+        p=self.stage_wd()
+        for token in ('', '1'*63, 'Z'*65, '!'*64, 'а'*64,'A'*63+' ', 'A'*63+'-', 'Z'*64+'\n'):
+            p.write_text(token+'\n')
+            self.assertFalse(f.finish())
+            self.assertFalse(self.answers)
+        p.write_text(WD_VALUE+'\n')
+        p.chmod(0o644)
+        self.assertFalse(f.finish())
+        self.assertFalse(self.answers)
+
+    def test_watchdog_race_and_changed_pane(self):
+        self.existing([WD]);self.prompt[WD]=g._WD_TOKEN_PROMPT
+        p=self.stage_wd()
+        self.wd_race=True
+        self.assertFalse(f.finish())
+        self.assertFalse(self.answers)
+        self.assertTrue(p.exists())
+        self.assertFalse(f.wd_record().exists())
+
+    def test_watchdog_cleanup_after_evidence(self):
+        self.existing([WD]);self.prompt[WD]=g._WD_TOKEN_PROMPT
+        self.hb=None
+        p=self.stage_wd()
+        self.assertFalse(f.finish(seconds=19))
+        self.assertTrue(p.exists() and f.wd_record().exists())
+        self.assertIn('[WAIT]',self.log.getvalue())
+        self.hb=0
+        self.id[WD]='%5'
+        self.assertFalse(f.finish(seconds=10))
+        self.assertTrue(p.exists())
+        self.id[WD]='%1'
+        self.assertFalse(f.finish(seconds=10))
+        self.assertFalse(p.exists() or f.wd_record().exists())
+
+    def test_watchdog_choice(self):
+        for answer in ('','G','g'):
+            with patch.object(f.getpass,'getpass',return_value=answer), \
+                 patch.object(f,'display_watchdog') as show:
+                value=f.choose_watchdog()
+                self.assertRegex(value,r'^[0-9a-f]{64}$')
+                show.assert_called_once_with(value)
+        for answer in ('E','e'):
+            with patch.object(f.getpass,'getpass',side_effect=[answer, '', '0'*63+'!',WD_VALUE]), \
+                 patch.object(f,'display_watchdog',side_effect=AssertionError):
+                self.assertEqual(f.choose_watchdog(),WD_VALUE)
 
 if __name__=="__main__":unittest.main()

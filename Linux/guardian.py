@@ -275,8 +275,9 @@ _DUO_START = re.compile(
     r"(?:\. Attempt \d+/\d+, PID \d+(?:\. Verify connections\.)?)?"
 )
 _SETUP = {
-    "watchdog": re.compile(r"WARN NEEDS_WATCHDOG_NAME(?: / MoonTrader watchdog --attach)?"),
-    "monitor": re.compile(r"WARN NEEDS_(?:BOT_TOKEN|CHAT_ID)(?: / MoonTrader monitor --attach)?"),
+    "watchdog": re.compile(r"WARN NEEDS_WATCHDOG_(?:NAME|TOKEN)(?: / MoonTrader watchdog --attach)?"),
+    "monitor": re.compile(r"WARN (?:NEEDS_BOT_TOKEN|NEEDS_CHAT_ID|BOT_PROMPT_OBSCURED)"
+                          r"(?: / MoonTrader monitor --attach)?"),
 }
 
 
@@ -646,6 +647,7 @@ def _duo_setup_active():
     # A leftover input file is not proof of an active wizard.
     entry = os.fsencode(Path(__file__).with_name("firstboot.py"))
     allowed = ([b"/usr/bin/python3", b"-IB", b"-u", entry, b"--finish"],
+               [b"/usr/bin/python3", b"-IB", b"-u", entry, b"--prepare"],
                [b"/usr/bin/python3", b"-I", b"-B", b"-u", entry, b"--duo"])
     for proc in Path("/proc").glob("[0-9]*"):
         try:
@@ -767,8 +769,7 @@ class Notices:
             return Sample(role, tuple(flags), wizard=_duo_setup_active())
         if getattr(guard, "_notice_confirmed_prompt", None):
             code = guard._notice_confirmed_prompt
-            if (role == "monitor" and code in ("NEEDS_CHAT_ID", "NEEDS_BOT_TOKEN")
-                    or role == "watchdog" and code == "NEEDS_WATCHDOG_NAME"):
+            if classify(role, "WARN " + code) == "setup":
                 return Sample(role, ("WARN " + code, *flags), wizard=_duo_setup_active())
         if not guard._notice_live:
             # An empty record after automatic OFF is not a manual stop.
@@ -797,7 +798,7 @@ class Notices:
         # Health.last changes only for a strictly newer MTCore log timestamp.
         # Also compare the raw stamp across observer restarts and log rotation.
         beat = None
-        if (tracker and not guard.reader.fault and tracker.last is not None
+        if (tracker and not guard._notice_prompt and not guard.reader.fault and tracker.last is not None
                 and tracker.stamp is not None):
             if not same or st.get("stamp") is None or tracker.stamp > st["stamp"]:
                 beat = tracker.last
@@ -873,6 +874,26 @@ class Notices:
                 print("Telegram worker unavailable", flush=True)
 
 
+_WD_TOKEN_PROMPT = "Enter WATCHDOG client token:"
+_WD_TOKEN_HINT = "Please, enter WATCHDOG client token for this profile or just hit ENTER to generate one."
+
+
+def _obscured_token(history, pid):
+    """Report a displaced prompt for diagnostics only. History never authorizes input."""
+    log = re.compile(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3}\|\d+\|INFO\|"
+                     + re.escape(str(pid)) + r"\|\d+\|MTLogger\(\d+\)\.")
+    for row in reversed(history.splitlines()):
+        if not row.strip():
+            continue
+        if row.startswith("Input BotToken: "):
+            message = row[len("Input BotToken: "):]
+            match = log.match(message)
+            return bool(match and message[match.end():].startswith("LogWorkerLoop|New log opened:"))
+        if not log.match(row):
+            return False
+    return False
+
+
 def console_line(guard,rec,unattended=False):
     """Match fixed setup prompts. Never return pane contents or submitted credentials."""
     if not guard.key or rec.get("adopted") or rec.get("stopping"):
@@ -898,6 +919,22 @@ def console_line(guard,rec,unattended=False):
                 heading=read("capture-pane","-p","-t",panel,"-S","0","-E",row)
                 if "WATCHDOG profile" not in heading.replace("\n",""):return "UNKNOWN",None
             return "NEEDS_WATCHDOG_NAME",panel
+        if key=="watchdog" and line.lstrip().startswith(_WD_TOKEN_PROMPT):
+            if line != _WD_TOKEN_PROMPT or int(col) not in (len(line),len(line)+1):
+                return "CHECK_CONSOLE",panel
+            if unattended:
+                # The hint may wrap on a narrow terminal. Only accept the two
+                # latest visible non-blank lines, never an old scrollback hit.
+                view=read("capture-pane","-p","-J","-t",panel,"-S","0","-E",row)
+                rows=[item.rstrip() for item in view.splitlines() if item.strip()]
+                if rows[-2:] != [_WD_TOKEN_HINT,_WD_TOKEN_PROMPT]:
+                    return "CHECK_CONSOLE",panel
+            return "NEEDS_WATCHDOG_TOKEN",panel
+        if (key=="monitor" and not line and int(col)==0
+                and not os.path.lexists(HOME/".config/bot-client/data/default.profile")):
+            history=read("capture-pane","-p","-J","-t",panel,"-S","-32","-E",row)
+            if _obscured_token(history,rec["pid"]):
+                return "BOT_PROMPT_OBSCURED",panel
         if key=="monitor" and line.endswith(":") and int(col) not in (len(line),len(line)+1):return "CHECK_CONSOLE",None
         if key=="monitor" and line=="Input BotToken:":return "NEEDS_BOT_TOKEN",panel
         if key=="monitor" and re.fullmatch(r"(?:Input |Enter )?(?:Telegram )?Chat[ _-]?ID:",line,re.I):
@@ -937,7 +974,8 @@ def heartbeat_age(pid,rec):
 
 def stage(guard,rec):
     code,_=console_line(guard,rec)
-    if code.startswith('NEEDS_') or code=='CHECK_CONSOLE':return code
+    if code.startswith('NEEDS_') or code in ('CHECK_CONSOLE','BOT_PROMPT_OBSCURED'):return code
+    if code=='UNKNOWN':return 'CHECK_CONSOLE'
     if guard.role=='monitor':
         return 'PROFILE_PRESENT_VERIFY_BOT' if _bot_profile_exists() else 'NO_BOT_PROFILE_CHECK_CONSOLE'
     age=heartbeat_age(rec['pid'],rec)
@@ -1283,7 +1321,8 @@ class Guardian:
             if self.key and time.monotonic()>=self.setup_next:
                 self.setup_next=time.monotonic()+15
                 code,_=console_line(self,rec)
-                if code.startswith('NEEDS_'):
+                self.setup_code=code
+                if classify(self.role,"WARN "+code)=="setup":
                     key=[rec['boot'],rec['pid'],code]
                     self._notice_confirmed_prompt = code if state.get('setup_notice')==key else None
                     if state.get('setup_notice')!=key and time.time()-rec['since']>=45:
@@ -1294,7 +1333,8 @@ class Guardian:
                 if state.get('setup_notice') and code=='NO_PROMPT_SEEN':
                     state.pop('setup_notice',None)
                     save(state,self.key)
-            self._notice_prompt = bool(state.get("setup_notice"))
+            self._notice_prompt = bool(state.get("setup_notice") or
+                                       self.setup_code not in ("", "NO_PROMPT_SEEN", "UNKNOWN"))
             if self.role == "monitor":
                 stopped = health.identity(rec["pid"])[1] in ("T", "t")
                 self._notice_live = (rec, None, stopped)

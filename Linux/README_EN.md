@@ -20,7 +20,17 @@ Check backups and detach any application consoles with Ctrl+B, then D. Leave pro
 
 - **Q** or Enter exits after inspection.
 - **U** backs up and updates Guardian and the first boot helper, restarts the Guardian service and checks application identities. Existing APT and needrestart settings stay in place. The update includes rollback on failure. Avoid the older master branch updater.
-- **A** finishes Duo profiles in existing managed sessions. The Duo update runs this separate step after a successful upgrade. If profile setup stops, check the prompts before retrying.
+- **P** finishes Duo profiles in existing managed sessions. The Duo update runs this separate step after a successful upgrade. If profile setup stops, check the prompts before retrying.
+
+## Duo credentials
+
+Menu letters accept either case. U and P collect required inputs before applying changes. Fresh installs collect them before package installation.
+
+1. At the WATCHDOG client token menu, Enter or G creates a new 64-character lowercase hexadecimal token. Copy it, then press any key. Choose E to enter an existing token with exactly 64 ASCII letters or digits. Case is preserved. The helper supplies the value only to the verified Watchdog token prompt.
+2. Use a separate Telegram control token and positive private Chat ID for BotClient. On an existing installation Enter at the BotClient token prompt skips it. Choose P later to finish.
+3. Private files `MTGuardian/.watchdog-setup` and `MTGuardian/.duo-setup` retain pending inputs until the corresponding heartbeat or profile check passes. The generated token is visible in terminal history. Keep that part of the output private.
+
+`BOT_PROMPT_OBSCURED` means background logging displaced the BotClient prompt. The helper sends nothing to it. Only for a known unconfigured BotClient, after the helper exits, use `MoonTrader monitor --stop`. Wait until `MoonTrader monitor --status` shows `Telegram Bot Monitor stopped`. Run `MoonTrader monitor </dev/null` from SSH, check `NEEDS_BOT_TOKEN`, then choose P. Watchdog keeps running.
 
 ## Fresh installation
 

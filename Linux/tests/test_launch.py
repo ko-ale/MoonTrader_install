@@ -68,9 +68,16 @@ class Entry(unittest.TestCase):
             ("core",False,"INSTALL",None,["--core-setup"]),
             ("duo",False,"INSTALL",None,["--duo-setup"]),
             ("core",True,"",None,["check"]), ("core",True,"U",None,["check","upgrade"]),
-            ("duo",True,"U",None,["check","upgrade","finish"]),
-            ("duo",True,"U","upgrade",["check","upgrade"]),
-            ("duo",True,"A",None,["check","finish"]), ("core",True,"U","check",["check"])
+            ("core",True,"u",None,["check","upgrade"]),
+            ("duo",True,"U",None,["check","prepare","upgrade","finish"]),
+            ("duo",True," u ",None,["check","prepare","upgrade","finish"]),
+            ("duo",True,"U","upgrade",["check","prepare","upgrade"]),
+            ("duo",True,"u","prepare",["check","prepare"]),
+            ("duo",True,"P","prepare",["check","prepare"]),
+            ("duo",True,"p","finish",["check","prepare","finish"]),
+            ("duo",True,"P",None,["check","prepare","finish"]),
+            ("duo",True,"q",None,["check"]), ("duo",True,"",None,["check"]),
+            ("core",True,"U","check",["check"])
         ]:
             actions=[]
             def run(*cmd):
@@ -82,6 +89,25 @@ class Entry(unittest.TestCase):
             self.assertEqual(result,int(bool(fail)))
             self.assertEqual(actions,steps)
 
+    def test_menu_choices_and_labels(self):
+        for mode, answer in [("core", "p"), ("duo", "A"), ("duo", "a")]:
+            invoke = Mock(return_value=0)
+            with patch("builtins.input", return_value=answer), patch.object(sys, "stdout", io.StringIO()) as out, self.assertRaises(launch.Problem):
+                launch.operate(mode, "lab", True, invoke)
+            self.assertIn("Update existing installation [U]", out.getvalue())
+            self.assertEqual("Configure Profiles [P]" in out.getvalue(), mode == "duo")
+            self.assertIn("Exit [Q]", out.getvalue())
+            self.assertNotIn("[A]", out.getvalue())
+            invoke.assert_called_once()
+            self.assertEqual(invoke.call_args.args[-1], "check")
+
+    def test_no_upgrade_after_blocked_check(self):
+        invoke = Mock(return_value=1)
+        with patch("builtins.input", return_value="u"), patch.object(sys, "stdout", io.StringIO()) as out, self.assertRaises(launch.Problem):
+            launch.operate("duo", "lab", True, invoke)
+        self.assertNotIn("[U]", out.getvalue())
+        invoke.assert_called_once()
+
     def test_finish_resolves_pinned_wizard(self):
         owner = Mock(pw_uid=0,pw_name="root",pw_dir="/root")
         with patch.object(maintenance.sys.stdin,"isatty",return_value=True), \
@@ -91,6 +117,10 @@ class Entry(unittest.TestCase):
             self.assertEqual(maintenance.finish(owner,{"firstboot.py":b"identical"}),0)
             self.assertEqual(run.call_args.args[0],["/usr/bin/python3","-IB","-u",
                              str(maintenance.LIB/"firstboot.py"),"--finish"])
+
+            self.assertEqual(maintenance.finish(owner,{"firstboot.py":b"identical"},"prepare"),0)
+            self.assertEqual(run.call_args.args[0],["/usr/bin/python3","-IB","-u",
+                             str(maintenance.LIB/"firstboot.py"),"--prepare"])
 
     def test_observer_uses_current_boot_and_pid_only(self):
         state = dict(version=1,boot="example",roles={"core":dict(identity=["example",101,202],
